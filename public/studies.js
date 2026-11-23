@@ -39,7 +39,9 @@
   function fibonacciLevels(points, extension = false, levels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.272, 1.414, 1.618, 2, 2.618]) {
     if (points.length < (extension ? 3 : 2)) return [];
     const difference = points[1].value - points[0].value;
-    return levels.map((ratio) => ({ ratio, value: extension ? points[2].value + difference * ratio : points[1].value - difference * ratio }));
+    // Retracement follows the drawing direction: A is 0 and B is 1.
+    // Extension retains its conventional C + (B - A) × ratio projection.
+    return levels.map((ratio) => ({ ratio, value: extension ? points[2].value + difference * ratio : points[0].value + difference * ratio }));
   }
   const defaultFibonacciConfig = () => ({
     levels: [
