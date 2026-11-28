@@ -417,6 +417,7 @@ $('#opinion-list').addEventListener('click', (event) => {
 });
 
 function syncControls() {
+  hideCnSuggestions();
   $('#market').value = state.market; $('#symbol').value = state.symbol; $('#anchor').value = state.anchor;
   renderPeriods(); $('#period-current').textContent = label();
   $('#period-label').textContent = label(); $('#market-label').textContent = marketLabels[state.market];
@@ -480,37 +481,90 @@ async function load(refresh = false) {
   } finally { if (requestId === state.requestId) { $('#loading').hidden = true; $('#refresh').disabled = false; } }
 }
 let cnSearchTimer, cnSearchController;
-function hideCnSuggestions() { $('#cn-suggestions').hidden = true; $('#cn-suggestions').replaceChildren(); }
-function showCnSuggestions(rows) {
-  const box = $('#cn-suggestions'); box.replaceChildren();
-  rows.forEach((row) => { const button = document.createElement('button'); button.type = 'button'; button.role = 'option'; button.dataset.symbol = row.symbol; button.dataset.name = row.name; button.innerHTML = `<strong>${escapeHtml(row.name)}</strong><span>${escapeHtml(row.symbol)}</span>`; box.append(button); });
-  box.hidden = !rows.length;
+let cnMatches = [], cnShown = 0;
+const cnBox = $('#cn-suggestions');
+function hideCnSuggestions() {
+  clearTimeout(cnSearchTimer);
+  cnSearchController?.abort();
+  cnBox.hidden = true;
+  cnBox.replaceChildren();
+  cnMatches = [];
+  cnShown = 0;
+}
+function appendCnMatches() {
+  cnBox.querySelector('[data-more]')?.remove();
+  for (const row of cnMatches.slice(cnShown, cnShown + 30)) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.role = 'option';
+    button.dataset.symbol = row.symbol;
+    button.innerHTML = `<strong>${escapeHtml(row.name)}</strong><span>${escapeHtml(row.exchange)} · ${escapeHtml(row.symbol)}</span>`;
+    cnBox.append(button);
+    cnShown++;
+  }
+  if (cnShown < cnMatches.length) {
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.dataset.more = '';
+    more.textContent = `显示更多（已显示 ${cnShown} / ${cnMatches.length}）`;
+    cnBox.append(more);
+  }
+}
+function cnMessage(text) {
+  const message = document.createElement('small');
+  message.className = 'cn-search-message';
+  message.textContent = text;
+  cnBox.replaceChildren(message);
+  cnBox.hidden = false;
+}
+async function findCnMatches(query, submit = false) {
+  const controller = new AbortController();
+  cnSearchController = controller;
+  try {
+    const response = await fetch(`/api/cn-search?q=${encodeURIComponent(query)}`, {signal: controller.signal});
+    if (!response.ok) throw new Error();
+    const {data} = await response.json();
+    if (controller.signal.aborted) return;
+    if (!data.length) return cnMessage('没有找到匹配的 A 股');
+    const normalize = (value) => value.normalize('NFKC').replace(/\s/g, '').toLowerCase();
+    if (submit && (data.length === 1 || normalize(data[0].name) === normalize(query))) {
+      state.market = 'cn'; state.symbol = data[0].symbol;
+      syncControls(); load(); return;
+    }
+    cnMatches = data;
+    cnShown = 0;
+    cnBox.replaceChildren();
+    appendCnMatches();
+    cnBox.hidden = false;
+  } catch {
+    if (!controller.signal.aborted) cnMessage('暂时无法搜索，请稍后重试');
+  }
 }
 $('#symbol').addEventListener('input', () => {
-  if ($('#market').value !== 'cn') return hideCnSuggestions();
+  hideCnSuggestions();
   const query = $('#symbol').value.trim();
-  clearTimeout(cnSearchTimer); cnSearchController?.abort();
-  if (query.length < 1) return hideCnSuggestions();
-  cnSearchTimer = setTimeout(async () => {
-    cnSearchController = new AbortController();
-    try { const response = await fetch(`/api/cn-search?q=${encodeURIComponent(query)}`, { signal: cnSearchController.signal }); const result = await response.json(); showCnSuggestions(result.data || []); } catch (error) { if (error.name !== 'AbortError') hideCnSuggestions(); }
-  }, 180);
+  if ($('#market').value === 'cn' && query) {
+    cnSearchTimer = setTimeout(() => findCnMatches(query), 180);
+  }
 });
-$('#cn-suggestions').addEventListener('click', (event) => {
-  const button = event.target.closest('[data-symbol]'); if (!button) return;
-  $('#symbol').value = button.dataset.name; state.market = 'cn'; state.symbol = button.dataset.symbol; hideCnSuggestions(); syncControls(); load();
+cnBox.addEventListener('click', (event) => {
+  if (event.target.closest('[data-more]')) return appendCnMatches();
+  const button = event.target.closest('[data-symbol]');
+  if (!button) return;
+  state.market = 'cn'; state.symbol = button.dataset.symbol;
+  syncControls(); load();
 });
-document.addEventListener('click', (event) => { if (!event.target.closest('.symbol-search')) hideCnSuggestions(); });
-$('#symbol-form').addEventListener('submit', async (event) => {
-  event.preventDefault(); hideCnSuggestions();
-  state.market = $('#market').value; const query = $('#symbol').value.trim();
-  if (state.market === 'cn' && query && !/^((sh|sz|bj)?\d{6})$/i.test(query)) {
-    try {
-      const response = await fetch(`/api/cn-search?q=${encodeURIComponent(query)}`), result = await response.json(), first = result.data?.[0];
-      if (!first) return toast('没有找到匹配的A股名称，请输入代码或换个关键词');
-      state.symbol = first.symbol; $('#symbol').value = first.symbol;
-    } catch { return toast('A股名称搜索暂时不可用，请输入6位代码'); }
-  } else state.symbol = state.market === 'cn' ? query : query.toUpperCase();
+document.addEventListener('click', (event) => {
+  if (!event.composedPath().includes($('#symbol-form'))) hideCnSuggestions();
+});
+$('#symbol-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  hideCnSuggestions();
+  const market = $('#market').value, query = $('#symbol').value.trim();
+  if (market === 'cn' && query && !/^(?:(?:sh|sz|bj)?\d{6})$/i.test(query)) {
+    findCnMatches(query, true); return;
+  }
+  state.market = market; state.symbol = market === 'cn' ? query : query.toUpperCase();
   syncControls(); load();
 });
 $('#market').addEventListener('change', () => { const market = $('#market').value; if (market === 'csv') return $('#csv-file').click(); state.market = market; state.symbol = defaults.find((item) => item.market === market).symbol; syncControls(); load(); });

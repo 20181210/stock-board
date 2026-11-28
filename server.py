@@ -7,28 +7,11 @@ import re
 import secrets
 import threading
 import time
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
-from market import aggregate, load_market, fetch, HTTP, cn_stock_name, cn_realtime_bar
-import urllib.parse
-
-
-def cn_suggest(query):
-    """Return a small public A-share name/code suggestion list."""
-    query = query.strip()[:32]
-    if not query:
-        return []
-    url = "https://searchapi.eastmoney.com/api/suggest/get?" + urllib.parse.urlencode({
-        "input": query, "type": 14, "token": "0c7e8b6f5b8c0c4f8b3e6a8c7d9e0f1a",
-    })
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"})
-    with HTTP.open(request, timeout=12) as response:
-        raw = json.loads(response.read().decode("utf-8"))
-    rows = raw.get("QuotationCodeTable", {}).get("Data", []) if isinstance(raw, dict) else []
-    return [dict(symbol=str(row.get("Code", "")), name=str(row.get("Name", "")), market="cn")
-            for row in rows if row.get("Code") and row.get("Name") and row.get("Classify") == "AStock"][:10]
+from market import aggregate, load_market, cn_stock_name, cn_realtime_bar
+from cn_catalog import canonical, search as cn_suggest
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "data" / "cache"
@@ -168,14 +151,13 @@ class Handler(BaseHTTPRequestHandler):
             args = parse_qs(parsed.query)
             try:
                 return self.send_json({"data": cn_suggest(args.get("q", [""])[0])})
-            except Exception:
-                return self.send_json({"data": [], "warning": "A股名称搜索暂时不可用"})
+            except (ValueError, OSError):
+                return self.send_json({"error": "A股名录暂时不可用，请稍后重试"}, 503)
         if parsed.path == "/api/cn-name":
             symbol = parse_qs(parsed.query).get("symbol", [""])[0].strip().lower()
             if not re.fullmatch(r"(?:(?:sh|sz|bj))?\d{6}", symbol):
                 return self.send_json({"error": "A股代码无效"}, 400)
-            if symbol.isdigit():
-                symbol = ("sh" if symbol.startswith(("6", "5", "9")) else "bj" if symbol.startswith(("4", "8", "92")) else "sz") + symbol
+            symbol = canonical(symbol)
             return self.send_json({"name": cn_stock_name(symbol), "symbol": symbol.upper()})
         if parsed.path == "/api/history":
             args = parse_qs(parsed.query)

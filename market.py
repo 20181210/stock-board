@@ -10,6 +10,7 @@ import re
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from cn_catalog import canonical, stock_name
 
 ROOT = Path(__file__).resolve().parent
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler(
@@ -116,6 +117,9 @@ def cn_stock_name(code):
     numeric code entered directly gets the same label as a name-search result.
     A failed name lookup must not prevent the historical chart from loading.
     """
+    name = stock_name(code)
+    if name:
+        return name
     try:
         text = fetch("https://qt.gtimg.cn/q=" + urllib.parse.quote(code, safe=""))
         # Example: v_sh600519="1~贵州茅台~600519~...".  Do not execute it.
@@ -134,8 +138,7 @@ def cn_realtime_bar(symbol):
     code = symbol.lower()
     if not re.fullmatch(r"(?:(?:sh|sz|bj))?\d{6}", code):
         return None
-    if code.isdigit():
-        code = ("sh" if code.startswith(("6", "5", "9")) else "bj" if code.startswith(("4", "8", "92")) else "sz") + code
+    code = canonical(code)
     try:
         fields = fetch("https://qt.gtimg.cn/q=" + urllib.parse.quote(code, safe="")).split("~")
         date = fields[30][:8]
@@ -173,8 +176,7 @@ def load_market(market, symbol):
         if not re.fullmatch(r"(?:(?:sh|sz|bj))?\d{6}", symbol.lower()):
             raise ValueError("A股请输入6位代码，例如600519、000001，也可加sh/sz/bj前缀")
         code = symbol.lower()
-        if code.isdigit():
-            code = ("sh" if code.startswith(("6", "5", "9")) else "bj" if code.startswith(("4", "8", "92")) else "sz") + code
+        code = canonical(code)
         bars, adjustment = sina_stock(code)
         names = {"sh600519": "贵州茅台", "sz000001": "平安银行", "sh000001": "上证指数"}
         name = names.get(code) or cn_stock_name(code) or code.upper()

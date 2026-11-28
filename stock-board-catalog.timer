@@ -1,0 +1,9 @@
+[Unit]
+Description=Update Stock Board A-share directory each morning
+
+[Timer]
+OnCalendar=*-*-* 09:20:00 Asia/Shanghai
+Persistent=true
+
+[Install]
+WantedBy=timers.target

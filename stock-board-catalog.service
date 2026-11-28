@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Stock Board A-share search directory
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/stock-board
+ExecStart=/usr/bin/python3 /opt/stock-board/cn_catalog.py

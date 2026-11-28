@@ -8,3 +8,5 @@
 .brand-mark{background:transparent;width:32px;height:32px;flex-shrink:0;border-radius:0;object-fit:contain}
 /* Local opinion knowledge base */
 .opinions-button{border-color:#d7e0e8;color:#52657b}.opinions-button span{background:#e5f5f0;color:#168b77}.opinions-button:hover{border-color:#89c6bb}.opinion-list{border-color:#e5eaf0}.opinion-item{border-color:#e5eaf0}.opinion-item header strong{color:#168b77}.opinion-item time,.opinion-item small{color:#8290a2}.opinion-item p{color:#334155}.opinion-item.voided header strong{color:#b87928}.opinion-void{color:#687b91}
+
+#cn-suggestions .cn-search-message{display:block;padding:9px;color:#536578}
