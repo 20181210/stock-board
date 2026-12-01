@@ -203,6 +203,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", (mimetypes.guess_type(str(path))[0] or "application/octet-stream") + "; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        # Static assets change on deploy; always revalidate so a browser cannot
+        # keep showing an older chart script with different colors.
+        self.send_header("Cache-Control", "no-cache, max-age=0")
         self.end_headers()
         self.wfile.write(raw)
 
