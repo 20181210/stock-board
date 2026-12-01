@@ -188,10 +188,32 @@ def load_market(market, symbol):
             raise ValueError("美股请输入代码，例如AAPL、NVDA、NDX")
         raw = re.sub(r"\.(OQ|N|A)$", "", code)
         raw = {"NDX": ".NDX", "IXIC": ".IXIC", "SPX": ".INX", "DJI": ".DJI"}.get(raw, raw)
-        bars, adjustment = sina_stock(raw, True)
+        # Sina's static US history lags roughly a day, so pull Tencent's current
+        # series for the same symbol and append any sessions Sina has not yet
+        # published. Indices use a leading-dot symbol without an exchange suffix.
+        fresh, quote_name = None, None
+        suffixes = ("",) if raw.startswith(".") else (".OQ", ".N", ".A")
+        for suffix in suffixes:
+            try:
+                candidate, candidate_name, _ = tencent("us" + raw + suffix, us=True)
+            except Exception:
+                continue
+            if candidate:
+                fresh, quote_name = candidate, candidate_name
+                break
+        try:
+            bars, adjustment = sina_stock(raw, True)
+            if fresh:
+                latest = bars[-1]["timestamp"] if bars else 0
+                bars = clean(bars + [bar for bar in fresh if bar["timestamp"] > latest])
+                adjustment += "（最新日线由腾讯补齐）"
+        except Exception:
+            if not fresh:
+                raise
+            bars, adjustment = fresh, "前复权（腾讯）"
         names = {"AAPL": "苹果", "NVDA": "英伟达", "SPY": "标普500 ETF", ".NDX": "纳斯达克100指数", ".IXIC": "纳斯达克综合指数", "TSLA": "特斯拉"}
-        return bars, dict(name=names.get(raw, raw), symbol=code, source="新浪财经完整历史", currency="USD", adjustment=adjustment,
-                         notice="已加载接口全部可用日线，不同品种起始日期不同，不含盘前盘后；可能延迟。股票按拆股比例复权，不回溯现金分红。")
+        return bars, dict(name=names.get(raw) or quote_name or raw, symbol=code, source="新浪财经完整历史 + 腾讯最新日线", currency="USD", adjustment=adjustment,
+                         notice="已加载接口全部可用日线，不同品种起始日期不同，不含盘前盘后；最新交易日由腾讯补齐，Sina 历史可能延迟一天。股票按拆股比例复权，不回溯现金分红。")
     if market == "fx":
         code = symbol.upper().replace("/", "").replace("=X", "")
         if not re.fullmatch(r"[A-Z]{6}", code):
