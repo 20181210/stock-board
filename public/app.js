@@ -348,8 +348,20 @@ function restoreDrawings() {
   }
   $('#drawing-save').textContent = saved.length ? `已保存 ${saved.length} 笔画线` : '画线自动保存';
 }
-function removeSelected() { if (state.selected) chart.removeOverlay(state.selected); else toast('先点击选中一笔画线，再删除'); }
-function undoDrawing() { if (state.drawingId) return selectTool('cursor'); const id = [...state.drawings.keys()].pop(); if (id) chart.removeOverlay(id); }
+/** Remove a drawing from both the chart and the persisted snapshot. */
+function deleteDrawing(id) {
+  if (!id) return;
+  if (chart.getOverlayById(id)) chart.removeOverlay(id);
+  state.drawings.delete(id);
+  if (state.selected === id) state.selected = null;
+  persistDrawings();
+}
+function removeSelected() { if (state.selected) deleteDrawing(state.selected); else toast('先点击选中一笔画线，再删除'); }
+function undoDrawing() {
+  if (state.drawingId) return selectTool('cursor');
+  const id = [...state.drawings.keys()].pop();
+  if (id) deleteDrawing(id); else toast('没有可撤销的画线');
+}
 $$('[data-tool]').forEach((button) => button.addEventListener('click', () => selectTool(button.dataset.tool)));
 $('#delete-drawing').addEventListener('click', removeSelected); $('#undo-drawing').addEventListener('click', undoDrawing);
 $('#line-color').addEventListener('input', () => {
