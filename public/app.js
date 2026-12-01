@@ -344,21 +344,33 @@ function renderWatchlist() {
   }).join('') || '<p class="empty-list">还没有自选，点击右上角＋添加当前品种。</p>';
 }
 function updateWatchlistName() {
-  if (state.market !== 'cn' || !state.meta?.name || state.meta.name === state.meta.symbol) return;
+  const name = state.meta?.name;
+  if (!name || name === state.meta.symbol) return;
+  if (state.market !== 'cn' && state.market !== 'us') return;
   let changed = false;
   state.watchlist.forEach((item) => {
-    if (item.market === 'cn' && item.symbol.replace(/^(sh|sz|bj)/i, '') === state.symbol.replace(/^(sh|sz|bj)/i, '') && item.name !== state.meta.name) {
-      item.name = state.meta.name; changed = true;
+    if (item.market !== state.market) return;
+    // A 股忽略交易所前缀，美股忽略 .OQ/.N/.A 后缀，再比较代码。
+    const same = state.market === 'cn'
+      ? item.symbol.replace(/^(sh|sz|bj)/i, '') === state.symbol.replace(/^(sh|sz|bj)/i, '')
+      : item.symbol.toUpperCase().replace(/\.(OQ|N|A)$/, '') === state.symbol.toUpperCase().replace(/\.(OQ|N|A)$/, '');
+    if (same && item.name !== name) {
+      item.name = name; changed = true;
     }
   });
   if (changed) store.set('watchlist', state.watchlist);
 }
-async function hydrateCnWatchlistNames() {
-  const pending = state.watchlist.filter((item) => item.market === 'cn' && (/^(?:SH|SZ|BJ)?\d{6}$/i.test(item.name || '') || !item.name));
+async function hydrateWatchlistNames() {
+  const pending = state.watchlist.filter((item) => {
+    if (item.market === 'cn') return /^(?:SH|SZ|BJ)?\d{6}$/i.test(item.name || '') || !item.name;
+    if (item.market === 'us') return !item.name || item.name.toUpperCase() === item.symbol.toUpperCase();
+    return false;
+  });
   if (!pending.length) return;
   const results = await Promise.all(pending.map(async (item) => {
     try {
-      const response = await fetch(`/api/cn-name?symbol=${encodeURIComponent(item.symbol)}`);
+      const endpoint = item.market === 'cn' ? 'cn-name' : 'us-name';
+      const response = await fetch(`/api/${endpoint}?symbol=${encodeURIComponent(item.symbol)}`);
       const result = await response.json();
       return result.name ? { item, name: result.name } : null;
     } catch { return null; }
@@ -651,5 +663,5 @@ $('#csv-file').addEventListener('change', async () => {
   } catch (error) { toast(error.message); $('#market').value = state.market; }
   $('#csv-file').value = '';
 });
-renderOpinions(); refreshOpinions(); syncControls(); hydrateCnWatchlistNames(); load();
+renderOpinions(); refreshOpinions(); syncControls(); hydrateWatchlistNames(); load();
 })();

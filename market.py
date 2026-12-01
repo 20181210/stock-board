@@ -50,9 +50,9 @@ def clean(rows):
     return sorted(result.values(), key=lambda b: b["timestamp"])
 
 
-def tencent(symbol, us=False):
+def tencent(symbol, us=False, count=None):
     endpoint = "usfqkline" if us else "fqkline"
-    count = 640 if us else 1500
+    count = count or (640 if us else 1500)
     url = "https://web.ifzq.gtimg.cn/appstock/app/%s/get?" % endpoint
     payload = json.loads(fetch(url + urllib.parse.urlencode({"param": "%s,day,,,%s,qfq" % (symbol, count)})))
     data = payload.get("data", {}).get(symbol, {}) if isinstance(payload.get("data"), dict) else {}
@@ -107,6 +107,25 @@ def sina_stock(symbol, us=False):
         bars.append(dict(timestamp=timestamp(date), volume=row.get("volume", 0),
                          **{key: float(row[key]) * scale for key in ("open", "high", "low", "close")}))
     return clean(bars), ("拆股复权（不含现金分红）" if factors and us else "比例前复权" if factors else "原始价格 / 指数点位")
+
+
+def us_stock_name(symbol):
+    """Resolve a US ticker to its Chinese display name via Tencent's quote.
+
+    Mirrors the A-share lookup so watchlist entries show a name instead of the
+    bare ticker. Returns None when the exchange suffix cannot be guessed.
+    """
+    raw = re.sub(r"\.(OQ|N|A)$", "", symbol.upper())
+    raw = {"NDX": ".NDX", "IXIC": ".IXIC", "SPX": ".INX", "DJI": ".DJI"}.get(raw, raw)
+    suffixes = ("",) if raw.startswith(".") else (".OQ", ".N", ".A")
+    for suffix in suffixes:
+        try:
+            _, name, _ = tencent("us" + raw + suffix, us=True, count=2)
+        except Exception:
+            continue
+        if name and not name.startswith("us"):
+            return name
+    return None
 
 
 def cn_stock_name(code):

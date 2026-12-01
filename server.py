@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
-from market import aggregate, load_market, cn_stock_name, cn_realtime_bar
+from market import aggregate, load_market, cn_stock_name, cn_realtime_bar, us_stock_name
 from cn_catalog import canonical, search as cn_suggest
 
 ROOT = Path(__file__).resolve().parent
@@ -159,6 +159,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "A股代码无效"}, 400)
             symbol = canonical(symbol)
             return self.send_json({"name": cn_stock_name(symbol), "symbol": symbol.upper()})
+        if parsed.path == "/api/us-name":
+            symbol = parse_qs(parsed.query).get("symbol", [""])[0].strip().upper()[:24]
+            if not re.fullmatch(r"\.?[A-Z][A-Z0-9.\-]{0,19}", symbol):
+                return self.send_json({"error": "美股代码无效"}, 400)
+            try:
+                name = us_stock_name(symbol)
+            except Exception:
+                name = None
+            return self.send_json({"name": name, "symbol": symbol})
         if parsed.path == "/api/history":
             args = parse_qs(parsed.query)
             get = lambda key, default: args.get(key, [default])[0]
