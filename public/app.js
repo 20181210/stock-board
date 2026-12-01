@@ -261,18 +261,22 @@ applyMovingAverages(); toggleIndicator('VOL');
 $$('[data-indicator]').forEach((button) => button.addEventListener('click', () => toggleIndicator(button.dataset.indicator)));
 
 function serializeOverlay(overlay) {
-  return { id: overlay.id, name: overlay.name, points: overlay.points.map((point) => ({
-    ...(point.timestamp != null ? { timestamp: point.timestamp } : { dataIndex: point.dataIndex }), value: point.value,
-  })), styles: overlay.styles, lock: overlay.lock, extendData: overlay.extendData };
+  return { id: overlay.id, name: overlay.name, points: overlay.points.map((point) => {
+    // Prefer the bar timestamp so the drawing can be re-anchored after a period
+    // switch; fall back to the raw index only when the bar is unavailable.
+    const bar = point.timestamp == null && point.dataIndex != null ? state.data[point.dataIndex] : null;
+    if (point.timestamp != null) return { timestamp: point.timestamp, value: point.value };
+    if (bar && bar.timestamp != null) return { timestamp: bar.timestamp, value: point.value };
+    return { dataIndex: point.dataIndex, value: point.value };
+  }), styles: overlay.styles, lock: overlay.lock, extendData: overlay.extendData };
 }
 function isFibonacci(drawing) { return ['fibRetracement', 'fibExtension'].includes(drawing.name); }
 function persistDrawings() {
   if (!state.drawingKey || state.restoring) return;
   const drawings = [...state.drawings.values()];
-  // Other drawings remain period-specific. Fibonacci points use timestamps, so
-  // keep them per instrument/alignment and reuse them across day/week/month.
-  store.set(state.drawingKey, drawings.filter((drawing) => !isFibonacci(drawing)));
-  store.set(state.fibDrawingKey, drawings.filter(isFibonacci));
+  // Overlay points are anchored by timestamp, so one snapshot per instrument is
+  // reused across every period (day/week/month) and alignment anchor.
+  store.set(state.drawingKey, drawings);
   $('#drawing-save').textContent = drawings.length ? `已保存 ${drawings.length} 笔画线` : '画线自动保存';
 }
 function drawingOptions(saved = {}) {
@@ -303,18 +307,22 @@ function selectTool(name) {
 function restoreDrawings() {
   selectTool('cursor');
   state.restoring = true; chart.removeOverlay(); state.drawings.clear(); state.selected = null;
-  state.drawingKey = `drawings:${state.market}:${state.symbol}:${state.period}:${state.anchor}`;
-  state.fibDrawingKey = `drawings:fib:${state.market}:${state.symbol}:${state.anchor}`;
-  const periodSaved = store.get(state.drawingKey, []);
+  const base = `drawings:${state.market}:${state.symbol}:${state.anchor}`;
+  state.drawingKey = base;
+  state.fibDrawingKey = `${base}:fib`;
+  const shared = store.get(base, []);
   const sharedFibs = store.get(state.fibDrawingKey, []);
-  // Migrate old period-bound Fibonacci drawings the first time their original
-  // period is opened after this change.
-  const legacyFibs = periodSaved.filter(isFibonacci);
-  const saved = [...periodSaved.filter((drawing) => !isFibonacci(drawing)), ...sharedFibs, ...legacyFibs]
+  // Drawings saved by older builds were bound to a single period; fold them in
+  // once so lines no longer vanish when the user switches period.
+  const legacy = store.get(`drawings:${state.market}:${state.symbol}:${state.period}:${state.anchor}`, []);
+  const saved = [...shared, ...sharedFibs, ...legacy]
     .filter((drawing, index, rows) => rows.findIndex((candidate) => candidate.id === drawing.id) === index);
   for (const drawing of saved) { state.drawings.set(drawing.id, drawing); chart.createOverlay(drawingOptions(drawing)); }
   state.restoring = false;
-  if (legacyFibs.length) persistDrawings();
+  if (sharedFibs.length || legacy.length) {
+    store.set(state.fibDrawingKey, []);
+    persistDrawings();
+  }
   $('#drawing-save').textContent = saved.length ? `已保存 ${saved.length} 笔画线` : '画线自动保存';
 }
 function removeSelected() { if (state.selected) chart.removeOverlay(state.selected); else toast('先点击选中一笔画线，再删除'); }
