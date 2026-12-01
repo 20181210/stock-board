@@ -271,6 +271,25 @@ function serializeOverlay(overlay) {
   }), styles: overlay.styles, lock: overlay.lock, extendData: overlay.extendData };
 }
 function isFibonacci(drawing) { return ['fibRetracement', 'fibExtension'].includes(drawing.name); }
+/** Index of the last bar whose timestamp is not after the given one. */
+function barIndexFor(timestamp) {
+  const data = state.data;
+  let low = 0, high = data.length - 1, found = -1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (data[middle].timestamp <= timestamp) { found = middle; low = middle + 1; }
+    else high = middle - 1;
+  }
+  return found;
+}
+/** Re-anchor stored timestamps onto the current period's bars. */
+function resolveDrawing(drawing) {
+  return { ...drawing, points: drawing.points.map((point) => {
+    if (point.timestamp == null) return point;
+    const index = barIndexFor(point.timestamp);
+    return index >= 0 ? { dataIndex: index, value: point.value } : point;
+  }) };
+}
 function persistDrawings() {
   if (!state.drawingKey || state.restoring) return;
   const drawings = [...state.drawings.values()];
@@ -317,7 +336,11 @@ function restoreDrawings() {
   const legacy = store.get(`drawings:${state.market}:${state.symbol}:${state.period}:${state.anchor}`, []);
   const saved = [...shared, ...sharedFibs, ...legacy]
     .filter((drawing, index, rows) => rows.findIndex((candidate) => candidate.id === drawing.id) === index);
-  for (const drawing of saved) { state.drawings.set(drawing.id, drawing); chart.createOverlay(drawingOptions(drawing)); }
+  for (const drawing of saved) {
+    const resolved = resolveDrawing(drawing);
+    state.drawings.set(resolved.id, resolved);
+    chart.createOverlay(drawingOptions(resolved));
+  }
   state.restoring = false;
   if (sharedFibs.length || legacy.length) {
     store.set(state.fibDrawingKey, []);
