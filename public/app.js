@@ -43,7 +43,7 @@ const state = {
   symbol: session.symbol || 'AAPL', period: session.period || '3', anchor: session.anchor || '2025-01-01',
   data: [], meta: null, watchlist: store.get('watchlist', defaults), filter: 'all', range: '120',
   opinions: [],
-  drawings: new Map(), selected: null, drawingId: null, drawingKey: '', fibDrawingKey: '', restoring: false,
+  drawings: new Map(), selected: null, lastSelected: null, drawingId: null, drawingKey: '', fibDrawingKey: '', restoring: false,
   controller: null, requestId: 0, csv: null, indicators: new Map(),
 };
 if (!store.get('watchlist-v2', false)) {
@@ -302,8 +302,8 @@ function drawingOptions(saved = {}) {
   return { ...saved,
     onDrawEnd: ({ overlay }) => { state.drawingId = null; state.drawings.set(overlay.id, serializeOverlay(overlay)); persistDrawings(); selectTool('cursor'); return false; },
     onPressedMoveEnd: ({ overlay }) => { state.drawings.set(overlay.id, serializeOverlay(overlay)); persistDrawings(); return false; },
-    onRemoved: ({ overlay }) => { state.drawings.delete(overlay.id); if (state.selected === overlay.id) state.selected = null; if (overlay.name === 'measurementRuler') $('#measurement-readout').hidden = true; persistDrawings(); return false; },
-    onSelected: ({ overlay }) => { state.selected = overlay.id; return false; },
+    onRemoved: ({ overlay }) => { state.drawings.delete(overlay.id); if (state.selected === overlay.id) state.selected = null; if (state.lastSelected === overlay.id) state.lastSelected = null; if (overlay.name === 'measurementRuler') $('#measurement-readout').hidden = true; persistDrawings(); return false; },
+    onSelected: ({ overlay }) => { state.selected = overlay.id; state.lastSelected = overlay.id; return false; },
     onDeselected: () => { state.selected = null; return false; },
   };
 }
@@ -325,7 +325,7 @@ function selectTool(name) {
 }
 function restoreDrawings() {
   selectTool('cursor');
-  state.restoring = true; chart.removeOverlay(); state.drawings.clear(); state.selected = null;
+  state.restoring = true; chart.removeOverlay(); state.drawings.clear(); state.selected = null; state.lastSelected = null;
   const base = `drawings:${state.market}:${state.symbol}:${state.anchor}`;
   state.drawingKey = base;
   state.fibDrawingKey = `${base}:fib`;
@@ -351,12 +351,24 @@ function restoreDrawings() {
 /** Remove a drawing from both the chart and the persisted snapshot. */
 function deleteDrawing(id) {
   if (!id) return;
+  // KLineCharts 9.8 has no getOverlays(); removeOverlay accepts an overlay id directly.
   if (chart.getOverlayById(id)) chart.removeOverlay(id);
   state.drawings.delete(id);
   if (state.selected === id) state.selected = null;
+  if (state.lastSelected === id) state.lastSelected = null;
   persistDrawings();
 }
-function removeSelected() { if (state.selected) deleteDrawing(state.selected); else toast('先点击选中一笔画线，再删除'); }
+function removeSelected() {
+  // Clicking the toolbar button blurs the chart, which clears `selected`; fall
+  // back to the last selected line, then to the most recent one.
+  const ids = [...state.drawings.keys()];
+  const id = (state.selected && state.drawings.has(state.selected)) ? state.selected
+    : (state.lastSelected && state.drawings.has(state.lastSelected)) ? state.lastSelected
+    : ids[ids.length - 1];
+  if (!id) return toast('没有可删除的画线');
+  deleteDrawing(id);
+  toast('已删除画线');
+}
 function undoDrawing() {
   if (state.drawingId) return selectTool('cursor');
   const id = [...state.drawings.keys()].pop();
