@@ -20,8 +20,8 @@ test('source and plot offset respect settings', () => {
   const result = calculate([{open:1,high:4,low:1,close:2},{open:2,high:6,low:1,close:3}], config);
   assert.deepEqual(result, [{},{ma0:4}]);
 });
-test('retracement uses B-(B-A)*r; extension uses C+(B-A)*r', () => {
-  assert.deepEqual(fibonacciLevels([{value:100},{value:200}], false, [0,0.5,1,1.618]), [{ratio:0,value:200},{ratio:0.5,value:150},{ratio:1,value:100},{ratio:1.618,value:38.19999999999999}]);
+test('retracement uses A+(B-A)*r; extension uses C+(B-A)*r', () => {
+  assert.deepEqual(fibonacciLevels([{value:100},{value:200}], false, [0,0.5,1,1.618]), [{ratio:0,value:100},{ratio:0.5,value:150},{ratio:1,value:200},{ratio:1.618,value:261.8}]);
   assert.deepEqual(fibonacciLevels([{value:200},{value:100},{value:150}], true, [0,1,1.618]), [{ratio:0,value:150},{ratio:1,value:50},{ratio:1.618,value:-11.800000000000011}]);
 });
 test('candle percentage compares close with previous close, including composite candles', () => {

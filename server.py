@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from market import aggregate, load_market, cn_stock_name, cn_realtime_bar, us_stock_name
+from cn_volatility import snapshot as cn_volatility_snapshot
 from cn_catalog import canonical, search as cn_suggest
 
 ROOT = Path(__file__).resolve().parent
@@ -21,15 +22,18 @@ LOCKS = {}
 LOCK = threading.Lock()
 OPINIONS_LOCK = threading.RLock()
 BOARD_STATE_LOCK = threading.RLock()
+LEGACY_RETIRED = "guanshi:legacy-drawings-retired"
 
 
 def read_board_state():
     with BOARD_STATE_LOCK:
         try:
             data = json.loads(BOARD_STATE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}
+        if not isinstance(data, dict):
+            raise ValueError("服务器设置文件格式无效")
+        return data
 
 
 def write_board_state(data):
@@ -44,6 +48,50 @@ def write_board_state(data):
         temporary = BOARD_STATE.with_suffix(".tmp")
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(BOARD_STATE)
+
+
+def patch_board_state(payload):
+    """Apply changes under the same lock as the atomic on-disk replacement."""
+    key, op = payload.get("key"), payload.get("op")
+    if not isinstance(key, str) or not key.startswith("guanshi:"):
+        raise ValueError("无效的设置名称")
+    with BOARD_STATE_LOCK:
+        data = read_board_state()
+        if data.get(LEGACY_RETIRED) == "true":
+            if key == LEGACY_RETIRED or key.startswith("guanshi:drawings:"):
+                return
+            if key.startswith("guanshi:annotations:") and op == "init":
+                return
+        if key.startswith("guanshi:annotations:"):
+            rows = json.loads(data.get(key, "[]"))
+            if op == "init":
+                if key in data:
+                    return
+                rows = payload.get("rows")
+                if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str) for row in rows):
+                    raise ValueError("画线格式无效")
+            elif op in ("add", "edit", "remove"):
+                ident = payload.get("id")
+                if not isinstance(ident, str) or not ident:
+                    raise ValueError("画线编号无效")
+                by_id = {row["id"]: row for row in rows}
+                if op == "remove":
+                    by_id.pop(ident, None)
+                else:
+                    row = payload.get("row")
+                    if not isinstance(row, dict) or row.get("id") != ident or not isinstance(row.get("points"), list):
+                        raise ValueError("画线格式无效")
+                    if op == "add" or ident in by_id:
+                        by_id[ident] = row
+                rows = list(by_id.values())
+            else:
+                raise ValueError("无效的画线操作")
+            data[key] = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+        elif op == "set":
+            data[key] = payload.get("value")
+        else:
+            raise ValueError("无效的设置操作")
+        write_board_state(data)
 
 
 def read_opinions():
@@ -144,9 +192,21 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/health":
             return self.send_json({"ok": True, "app": "free-chart"})
         if parsed.path == "/api/state":
-            return self.send_json({"data": read_board_state()})
+            try:
+                return self.send_json({"data": read_board_state()})
+            except (OSError, ValueError):
+                return self.send_json({"error": "服务器设置读取失败"}, 503)
         if parsed.path == "/api/opinions":
             return self.send_json({"data": read_opinions()})
+        if parsed.path == "/api/cn-volatility":
+            args = parse_qs(parsed.query)
+            symbol = args.get("symbol", [""])[0]
+            try:
+                return self.send_json(cn_volatility_snapshot(symbol, history))
+            except ValueError as error:
+                return self.send_json({"error": str(error)}, 400)
+            except Exception:
+                return self.send_json({"error": "个股或基准指数行情暂时不可用，请稍后重试"}, 503)
         if parsed.path == "/api/cn-search":
             args = parse_qs(parsed.query)
             try:
@@ -213,14 +273,23 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            max_length = 1_000_000 if parsed.path == "/api/state" else 10_000
+            max_length = 1_000_000 if parsed.path in ("/api/state", "/api/state-patch") else 10_000
             if not 0 < length <= max_length:
                 raise ValueError("请求内容无效")
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("请求内容无效")
+            if parsed.path == "/api/state-patch":
+                patch_board_state(payload)
+                return self.send_json({"ok": True})
             if parsed.path == "/api/state":
-                write_board_state(payload)
+                # Older tabs still send full snapshots. Protect migrated drawings.
+                with BOARD_STATE_LOCK:
+                    existing = read_board_state()
+                    settings = {k: v for k, v in payload.items() if not k.startswith("guanshi:annotations:")}
+                    if existing.get(LEGACY_RETIRED) == "true":
+                        settings = {k: v for k, v in settings.items() if k != LEGACY_RETIRED and not k.startswith("guanshi:drawings:")}
+                    write_board_state({**existing, **settings})
                 return self.send_json({"ok": True, "count": len(payload)})
             if parsed.path == "/api/opinions":
                 return self.send_json({"data": create_opinion(payload)}, 201)

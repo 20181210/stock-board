@@ -1,5 +1,11 @@
 'use strict';
 (function () {
+  function outline(key, points) {
+    return {key, type:'line', attrs:{coordinates:[...points, points[0]]}};
+  }
+  function corners(a,b) {
+    return [a,{x:b.x,y:a.y},b,{x:a.x,y:b.y}];
+  }
   klinecharts.registerOverlay({ name: 'measurementRuler', totalStep: 3,
     needDefaultPointFigure: true, needDefaultXAxisFigure: true, needDefaultYAxisFigure: true,
     createPointFigures({ coordinates, overlay, bounding, precision, xAxis }) {
@@ -15,12 +21,33 @@
       const labelX = Math.max(8, Math.min(bounding.width - 285, middleX - 138));
       const labelY = top >= 64 ? top - 59 : Math.min(bounding.height - 56, Math.max(3, top + 8));
       return [
-        { key: 'area', type: 'rect', attrs: { x: left, y: top, width: Math.max(1, Math.abs(second.x - first.x)), height: Math.max(1, Math.abs(second.y - first.y)) }, styles: { color: `${color}16`, borderColor: `${color}70`, borderSize: 1, style: 'stroke_fill' } },
+        { ...outline('border', corners(first,second)), styles:{color, size:1} },
+        { key: 'area', ignoreEvent:true, type: 'rect', attrs: { x: left, y: top, width: Math.max(1, Math.abs(second.x - first.x)), height: Math.max(1, Math.abs(second.y - first.y)) }, styles: { color: `${color}16`, borderColor: `${color}70`, borderSize: 1, style: 'stroke_fill' } },
         { key: 'horizontal', type: 'line', attrs: { coordinates: [{ x: first.x, y: middleY }, { x: second.x, y: middleY }] }, styles: { color, size: 1, style: 'dashed', dashedValue: [4, 3] } },
         { key: 'vertical', type: 'line', attrs: { coordinates: [{ x: middleX, y: first.y }, { x: middleX, y: second.y }] }, styles: { color, size: 1, style: 'dashed', dashedValue: [4, 3] } },
         { key: 'label-bg', type: 'rect', ignoreEvent: true, attrs: { x: labelX, y: labelY, width: 277, height: 51 }, styles: { color, borderRadius: 5, style: 'fill' } },
         ...lines.map((text, index) => ({ key: `label${index}`, type: 'text', ignoreEvent: true, attrs: { x: labelX + 11, y: labelY + 15 + index * 20, text, baseline: 'middle' }, styles: { color: '#fff', size: 12 } })),
       ];
+    },
+  });
+  klinecharts.registerOverlay({
+    name: 'rect', totalStep: 3, needDefaultPointFigure: true,
+    createPointFigures({coordinates}) {
+      if (coordinates.length < 2) return [];
+      const [a,b] = coordinates;
+      return [outline('border', corners(a,b)), {key:'box', ignoreEvent:true, type:'rect', attrs:{x:Math.min(a.x,b.x), y:Math.min(a.y,b.y),
+        width:Math.max(1,Math.abs(a.x-b.x)), height:Math.max(1,Math.abs(a.y-b.y))},
+        styles:{style:'stroke_fill', borderSize:1.5}}];
+    },
+  });
+  klinecharts.registerOverlay({
+    name: 'convergingTriangle', totalStep: 4, needDefaultPointFigure: true,
+    createPointFigures({coordinates}) {
+      if (coordinates.length < 2) return [];
+      const [upper, lower, apex] = coordinates;
+      if (!apex) return [{key:'base', type:'line', attrs:{coordinates:[upper,lower]}, styles:{style:'dashed'}}];
+      return [outline('border',[upper,apex,lower]), {key:'triangle', ignoreEvent:true, type:'polygon', attrs:{coordinates:[upper,apex,lower]},
+        styles:{style:'stroke_fill', borderSize:1.5}}];
     },
   });
   const palette = ['#808994', '#e25563', '#f09736', '#ccac35', '#50a16d', '#20a9b7', '#6d88a8', '#ec9a2f', '#e75b67', '#9d6bba', '#727ab2', '#5e8d99'];

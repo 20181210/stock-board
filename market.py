@@ -286,11 +286,12 @@ def aggregate(bars, period="3", anchor="2025-01-01"):
     bars = clean(bars)
     if not bars:
         return []
-    if unit == "D":
+    anchor_index = 0
+    if unit == "D" and size > 1:
         anchor_ts = timestamp(anchor)
         if anchor_ts > bars[-1]["timestamp"]:
             raise ValueError("对齐日期晚于最新数据，请选择更早日期")
-        if size > 1 and anchor_ts < bars[0]["timestamp"]:
+        if anchor_ts < bars[0]["timestamp"]:
             raise ValueError("对齐日期早于当前数据范围，请选择首条数据日期或之后，以保证分组稳定")
         anchor_index = bisect.bisect_left([b["timestamp"] for b in bars], anchor_ts)
     grouped = {}
