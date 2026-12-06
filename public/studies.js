@@ -57,12 +57,18 @@
     if (!current || !previous || !Number.isFinite(current.close) || !Number.isFinite(previous.close) || previous.close === 0) return null;
     return (current.close - previous.close) / previous.close * 100;
   }
+  function candleAmplitude(current, previous) {
+    if (!Number.isFinite(current?.high) || !Number.isFinite(current?.low) || current.high < current.low ||
+        !Number.isFinite(previous?.close) || previous.close <= 0) return null;
+    const percent = (current.high - current.low) / previous.close * 100;
+    return Number.isFinite(percent) ? percent : null;
+  }
   function measureRange(first, second) {
     const difference = second.value - first.value;
     return { difference, percentage: first.value === 0 ? null : difference / first.value * 100,
       bars: Number.isFinite(first.dataIndex) && Number.isFinite(second.dataIndex) ? Math.abs(Math.round(second.dataIndex) - Math.round(first.dataIndex)) : null,
       days: Number.isFinite(first.timestamp) && Number.isFinite(second.timestamp) ? Math.abs(second.timestamp - first.timestamp) / 86400000 : null };
   }
-  const api = { defaultConfig, movingAverage, sourceValue, calculate, fibonacciLevels, defaultFibonacciConfig, candleChange, measureRange };
+  const api = { defaultConfig, movingAverage, sourceValue, calculate, fibonacciLevels, defaultFibonacciConfig, candleChange, candleAmplitude, measureRange };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.ChartStudies = api;
 })(globalThis);

@@ -1,6 +1,7 @@
 """Chart server. Run: python server.py"""
 import argparse
 import datetime as dt
+import gzip
 import json
 import mimetypes
 import re
@@ -10,6 +11,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from watch_quotes import quotes
 from market import aggregate, load_market, cn_stock_name, cn_realtime_bar, us_stock_name
 from cn_volatility import snapshot as cn_volatility_snapshot
 from cn_catalog import canonical, search as cn_suggest
@@ -178,9 +180,15 @@ def history(market, symbol, refresh=False):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send_json(self, payload, status=200):
+    def send_json(self, payload, status=200, compress=False):
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        if compress:
+            self.send_header("Vary", "Accept-Encoding")
+            accept = self.headers.get("Accept-Encoding", "")
+            if len(raw) >= 16384 and re.search(r"(?:^|,)\s*gzip\s*(?:,|$)", accept, re.I):
+                raw = gzip.compress(raw, compresslevel=1)
+                self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
@@ -189,6 +197,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/watch-quotes":
+            query = parse_qs(parsed.query)
+            try:
+                data = quotes(query.get("market", [""])[0], query.get("symbol", []))
+                return self.send_json({"quotes": data})
+            except ValueError as error:
+                return self.send_json({"error": str(error)}, 400)
+            except Exception:
+                return self.send_json({"error": "报价源暂时不可用"}, 502)
         if parsed.path == "/api/health":
             return self.send_json({"ok": True, "app": "free-chart"})
         if parsed.path == "/api/state":
@@ -249,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
                     lastDate=dt.datetime.fromtimestamp(bars[-1]["timestamp"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d"),
                     rawCount=len(bars), period=period, anchor=anchor)
                 del result["bars"]
-                return self.send_json(result)
+                return self.send_json(result, compress=True)
             except ValueError as error:
                 return self.send_json({"error": str(error)}, 400)
             except Exception as error:

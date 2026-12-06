@@ -66,6 +66,8 @@ const store = {
   get(key, fallback) { try { return JSON.parse(localStorage.getItem(`guanshi:${key}`)) ?? fallback; } catch { return fallback; } },
   set(key, value) { try { const name = 'guanshi:' + key, serialized = JSON.stringify(value); if (localStorage.getItem(name) !== serialized) queueChange({op:'set', key:name, value:serialized}); } catch { toast('浏览器存储空间不足，设置或画线未能保存'); } },
 };
+const drawingLockKey = 'stock-board:drawings-locked';
+let drawingsLocked = localStorage.getItem(drawingLockKey) !== 'false';
 const defaults = [
   { market: 'us', symbol: 'AAPL', name: '苹果' }, { market: 'us', symbol: 'NVDA', name: '英伟达' },
   { market: 'us', symbol: 'SPY', name: '标普500 ETF' }, { market: 'us', symbol: 'NDX', name: '纳斯达克100指数' },
@@ -93,10 +95,6 @@ let fibConfig = store.get('fib-config', ChartStudies.defaultFibonacciConfig());
 if (!fibConfig || !Array.isArray(fibConfig.levels)) fibConfig = ChartStudies.defaultFibonacciConfig();
 const savedOpenSymbols = store.get('open-symbols', defaults.slice(0, 4).map(({ market, symbol, name }) => ({ market, symbol, name })));
 const openSymbols = Array.isArray(savedOpenSymbols) ? savedOpenSymbols.filter((item) => item && item.market && item.symbol) : defaults.slice(0, 4).map(({ market, symbol, name }) => ({ market, symbol, name }));
-for (const item of state.watchlist) {
-  const opened = openSymbols.find((candidate) => symbolKey(candidate) === symbolKey(item));
-  if (opened && Number.isFinite(opened.lastPct)) Object.assign(item, { lastPrice: opened.lastPrice, lastPct: opened.lastPct, lastChange: opened.lastChange });
-}
 let toastTimer;
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 4200); }
 function dateText(timestamp) { return new Date(timestamp).toISOString().slice(0, 10); }
@@ -129,6 +127,7 @@ const chart = klinecharts.init('chart', { locale: 'zh-CN', timezone: 'UTC', styl
       { title: '时间', value: '{time}' }, { title: '开', value: '{open}' }, { title: '高', value: '{high}' },
       { title: '低', value: '{low}' }, { title: '收', value: '{close}' },
       { title: '涨跌幅', value: { text: percentText(ChartStudies.candleChange(current, prev)), color: changeColor(ChartStudies.candleChange(current, prev)) } },
+      { title: '振幅', value: amplitudeText(current, prev) },
     ] }, priceMark: { high: { color: '#66758a' }, low: { color: '#66758a' } } },
   indicator: { tooltip: { text: { color: '#6b7789', size: 10 } }, lines: [{ color: '#dcb875' }, { color: '#81a9ed' }, { color: '#b197da' }] },
   xAxis: { axisLine: { color: '#e2e7ee' }, tickLine: { show: false }, tickText: { color: '#66778c', size: 10 } },
@@ -151,10 +150,15 @@ setSidebarCollapsed(store.get('sidebar-collapsed', true));
 $('#sidebar-toggle').addEventListener('click', () => setSidebarCollapsed(!$('.workspace').classList.contains('sidebar-collapsed')));
 function percentText(value) { return value == null ? '—' : `${value > 0 ? '+' : ''}${value.toFixed(2)}%`; }
 function changeColor(value) { const c = priceColors(); return value > 0 ? c.upColor : value < 0 ? c.downColor : c.noChangeColor; }
+function amplitudeText(current, previous) {
+  const amplitude = ChartStudies.candleAmplitude(current, previous);
+  return amplitude == null ? '—' : amplitude.toFixed(2) + '%';
+}
 function showCandleChange(current, previous) {
   const value = ChartStudies.candleChange(current, previous);
   $('#candle-change').textContent = current ? `${dateText(current.timestamp)} 涨跌幅 ${percentText(value)}` : '';
   $('#candle-change').style.color = changeColor(value);
+  $('#candle-amplitude').textContent = current ? '振幅 ' + amplitudeText(current, previous) : '';
 }
 function direction(value) { return value > 0 ? 'up' : value < 0 ? 'down' : 'flat'; }
 function symbolKey(item) { return item.market + ':' + BoardDrawings.symbolCode(item.market,item.symbol); }
@@ -180,11 +184,7 @@ function updateOpenSymbolQuote(last, previous, decimals) {
   item.lastChange = change;
   item.lastPct = ChartStudies.candleChange(last, previous);
   store.set('open-symbols', openSymbols); renderSymbolTabs();
-  const watch = state.watchlist.find((row) => symbolKey(row) === symbolKey(state));
-  if (watch) {
-    Object.assign(watch, { lastPrice: item.lastPrice, lastChange: item.lastChange, lastPct: item.lastPct });
-    store.set('watchlist', state.watchlist); renderWatchlist();
-  }
+
 }
 $('#symbol-tabs').addEventListener('click', (event) => {
   const close = event.target.closest('[data-close-tab]');
@@ -206,7 +206,48 @@ chart.subscribeAction('onCrosshairChange', ({ kLineData, dataIndex }) => {
 });
 
 const ruler = { armed: false, origin: null, pointer: null, startPixel: null, dragging: false, end: null };
+let snapRuler = localStorage.getItem('stock-board:ruler-snap') === 'true';
 let touchDrawing = null;
+let measureId = null;
+let volumeBars, cumulativeVolume, volumeAvailable;
+function measureVolume(a, b) {
+  if (volumeBars !== state.data) {
+    volumeBars = state.data;
+    cumulativeVolume = [0];
+    volumeAvailable = false;
+    for (const bar of volumeBars) {
+      if (bar.volume > 0) volumeAvailable = true;
+      cumulativeVolume.push(cumulativeVolume.at(-1) + (Number.isFinite(bar.volume) ? bar.volume : 0));
+    }
+  }
+  const from = Math.min(a, b), to = Math.max(a, b);
+  if (!volumeAvailable || from < 0 || to >= volumeBars.length) return null;
+  return cumulativeVolume[to + 1] - cumulativeVolume[from];
+}
+function clearMeasure() {
+  if (measureId) chart.removeOverlay(measureId);
+  measureId = null;
+  $('#measurement-readout').hidden = true;
+}
+function rulerPrices() {
+  return [ruler.origin, ruler.end].map(point => snapRuler && state.data[point.dataIndex]
+    ? { ...point, value: state.data[point.dataIndex].close }
+    : point);
+}
+function previewRuler(tracking = true) {
+  const points = rulerPrices();
+  const extendData = {tracking, tickSize:state.meta?.tickSize, volume:measureVolume(points[0].dataIndex, points[1].dataIndex)};
+  if (measureId) chart.overrideOverlay({id:measureId, points, extendData});
+  else measureId = chart.createOverlay({name:'rangeMeasure', lock:true, points, extendData}, 'candle_pane');
+}
+$('#ruler-snap').setAttribute('aria-pressed', String(snapRuler));
+$('#ruler-snap').addEventListener('click', () => {
+  snapRuler = !snapRuler;
+  localStorage.setItem('stock-board:ruler-snap', String(snapRuler));
+  $('#ruler-snap').setAttribute('aria-pressed', String(snapRuler));
+  if (ruler.armed && ruler.origin) previewRuler();
+});
+$('#ruler-cancel').addEventListener('click', () => selectTool('cursor'));
 function sizeRulerSurface() {
   const pane = chart.getDom('candle_pane', 'main');
   if (!pane) return;
@@ -214,22 +255,31 @@ function sizeRulerSurface() {
   Object.assign($('#ruler-surface').style, { left: `${rect.left - host.left}px`, top: `${rect.top - host.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
 }
 new ResizeObserver(() => { if (ruler.armed || touchDrawing) requestAnimationFrame(sizeRulerSurface); }).observe($('#chart'));
-function rulerPoint(event, limitToHistory = true) {
+function rulerPoint(event) {
   const rect = $('#ruler-surface').getBoundingClientRect();
   const x = Math.max(0, Math.min(rect.width, event.clientX - rect.left));
   const y = Math.max(0, Math.min(rect.height, event.clientY - rect.top));
   const point = chart.convertFromPixel([{ x, y }], { paneId: 'candle_pane' })[0];
   if (!point || !Number.isFinite(point.value)) return null;
-  const index = Math.round(point.dataIndex);
-  if (!Number.isFinite(index) || !state.data.length) return null;
-  const dataIndex = limitToHistory ? Math.max(0, Math.min(state.data.length - 1, index)) : index;
+  const dataIndex = Math.round(point.dataIndex);
+  if (!Number.isFinite(dataIndex) || !state.data.length) return null;
   return { value: point.value, dataIndex, ...(state.data[dataIndex] ? {timestamp:state.data[dataIndex].timestamp} : {}) };
 }
 function updateMeasurementReadout(first, second) {
   const value = ChartStudies.measureRange(first, second);
   $('#measurement-readout').hidden = false;
-  $('#measurement-readout').textContent = `测量：价格差 ${value.difference.toFixed(chart.getPriceVolumePrecision().price)}，涨跌幅 ${percentText(value.percentage)}，${value.bars} 根K线间隔，${value.days} 自然日`;
+  $('#measurement-readout').textContent = `测量：价格差 ${value.difference.toFixed(chart.getPriceVolumePrecision().price)}，涨跌幅 ${percentText(value.percentage)}，${value.bars} 根K线间隔，${value.days ?? '—'} 自然日`;
 }
+$('#chart').addEventListener('pointerdown', event => {
+  const pane = chart.getDom('candle_pane', 'main');
+  if (!pane?.contains(event.target) || !event.isPrimary || event.button !== 0) return;
+  if (!event.shiftKey || event.pointerType !== 'mouse') { clearMeasure(); return; }
+  if (state.drawingId || touchDrawing || !state.drawingKey) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  selectTool('measurementRuler');
+  beginMeasurement(event);
+}, true);
 $('#ruler-surface').addEventListener('pointerdown', (event) => {
   if (touchDrawing && event.button === 0) {
     event.preventDefault();
@@ -237,27 +287,30 @@ $('#ruler-surface').addEventListener('pointerdown', (event) => {
     event.currentTarget.setPointerCapture(event.pointerId);
     return;
   }
-  if (!ruler.armed || event.button !== 0) return;
+  beginMeasurement(event);
+});
+function beginMeasurement(event) {
+  if (!ruler.armed || !event.isPrimary || ruler.pointer !== null || event.button !== 0) return;
   const point = rulerPoint(event); if (!point) return;
   event.preventDefault(); ruler.pointer = event.pointerId; ruler.startPixel = [event.clientX, event.clientY]; ruler.dragging = false;
   $('#ruler-surface').setPointerCapture(event.pointerId);
   if (!ruler.origin) {
     ruler.origin = point;
-    state.drawingId = chart.createOverlay(drawingOptions({ name: 'measurementRuler', points: [point], paneId: 'candle_pane' }), 'candle_pane');
+    $('#ruler-hint').textContent = '拖至终点或再点一次';
   } else { ruler.dragging = true; }
   ruler.end = point;
-});
+  previewRuler();
+}
 $('#ruler-surface').addEventListener('pointermove', (event) => {
-  if (!ruler.armed || !ruler.origin) return;
+  if (!ruler.armed || !ruler.origin || !event.isPrimary || (ruler.pointer !== null && event.pointerId !== ruler.pointer)) return;
   const point = rulerPoint(event); if (!point) return;
   ruler.end = point;
-  if (ruler.pointer != null && Math.hypot(event.clientX - ruler.startPixel[0], event.clientY - ruler.startPixel[1]) > 4) ruler.dragging = true;
-  chart.overrideOverlay({ id: state.drawingId, points: [ruler.origin, point] });
-  updateMeasurementReadout(ruler.origin, point);
+  if (ruler.pointer != null && Math.hypot(event.clientX - ruler.startPixel[0], event.clientY - ruler.startPixel[1]) > (event.pointerType === 'touch' ? 9 : 4)) ruler.dragging = true;
+  previewRuler();
 });
 $('#ruler-surface').addEventListener('pointerup', (event) => {
   if (touchDrawing && touchDrawing.pointer === event.pointerId) {
-    const point = rulerPoint(event, false);
+    const point = rulerPoint(event);
     if (!point) return;
     touchDrawing.pointer = null;
     touchDrawing.points.push(point);
@@ -270,12 +323,15 @@ $('#ruler-surface').addEventListener('pointerup', (event) => {
   if (!ruler.armed || event.pointerId !== ruler.pointer) return;
   ruler.pointer = null;
   if (!ruler.dragging) return;
-  const point = rulerPoint(event) || ruler.end;
-  const origin = ruler.origin;
-  finishPointerDrawing({name:'measurementRuler'},[origin,point]);
-  updateMeasurementReadout(origin,point);
+  ruler.end = rulerPoint(event) || ruler.end;
+  const points = rulerPrices();
+  previewRuler(false);
+  selectTool('cursor', true);
+  updateMeasurementReadout(...points);
 });
-$('#ruler-surface').addEventListener('pointercancel', () => selectTool('cursor'));
+$('#ruler-surface').addEventListener('pointercancel', event => {
+  if (event.pointerId === ruler.pointer || event.pointerId === touchDrawing?.pointer) selectTool('cursor');
+});
 
 function applyMovingAverages() {
   const figures = maConfig.lines.flatMap((line, index) => line.enabled ? [{ key: `ma${index}`, title: `${line.type === 'default' ? maConfig.defaultType : line.type}${line.period}: `, type: 'line', styles: () => ({ color: line.color, size: 1.4 }) }] : []);
@@ -295,6 +351,7 @@ function renderFibSettings(config = fibConfig) {
   $('#fib-rows').innerHTML = config.levels.map((level, index) => `<label class="fib-row"><input name="enabled" data-fib-index="${index}" type="checkbox" ${level.enabled !== false ? 'checked' : ''}><input name="ratio" data-fib-index="${index}" type="number" step="0.001" value="${level.ratio}" aria-label="斐波那契比例 ${level.ratio}"><input name="color" data-fib-index="${index}" type="color" value="${level.color || '#808994'}" aria-label="斐波那契 ${level.ratio} 颜色"></label>`).join('');
 }
 function applyFibToSelected() {
+  if (drawingsLocked) return;
   const overlay = state.selected && chart.getOverlayById(state.selected);
   if (!overlay || !['fibRetracement', 'fibExtension'].includes(overlay.name)) return toast('请先在图表中选中一条斐波那契线');
   chart.overrideOverlay({ id: overlay.id, extendData: { ...(overlay.extendData || {}), levels: fibConfig.levels, fill: fibConfig.fill } });
@@ -342,9 +399,10 @@ function drawingStatus() {
     ? '正在同步画线…' : count ? `已保存 ${count} 笔画线` : '画线自动保存';
 }
 function recordDrawing(overlay) {
-  if (state.restoring || !state.drawingKey) return;
+  if (drawingsLocked || state.restoring || !state.drawingKey) return;
   const old = state.drawings.get(overlay.id);
   const row = BoardDrawings.capture(overlay, old, state.data, state.period);
+  if (row.name === 'measurementRuler') keepMeasurementDates(overlay, row);
   state.drawings.set(row.id, row);
   queueChange({op:old ? 'edit' : 'add', key:state.drawingKey, id:row.id, row});
   drawingStatus();
@@ -365,7 +423,27 @@ function finishPointerDrawing(options,points) {
   if (overlay) { recordDrawing(overlay); state.selected = id; }
   selectTool('cursor');
 }
+// Locked figures use the original geometry but yield pointer and touch gestures to the chart.
+function lockedDrawingOptions(saved) {
+  const name = 'locked-' + saved.name;
+  if (!klinecharts.getOverlayClass(name)) {
+    const Original = klinecharts.getOverlayClass(saved.name);
+    if (!Original) return { ...saved, lock: true };
+    const original = new Original();
+    const template = { name, totalStep: original.totalStep, styles: original.styles };
+    for (const part of ['createPointFigures', 'createXAxisFigures', 'createYAxisFigures']) {
+      if (!original[part]) continue;
+      template[part] = function (context) {
+        const figures = original[part].call(this, context) || [];
+        return [].concat(figures).map(figure => ({ ...figure, ignoreEvent: true }));
+      };
+    }
+    klinecharts.registerOverlay(template);
+  }
+  return { ...saved, name, lock: true };
+}
 function drawingOptions(saved) {
+  if (drawingsLocked) return lockedDrawingOptions(saved);
   return { ...saved,
     onDrawEnd: ({overlay}) => { state.drawingId = null; recordDrawing(overlay); state.selected = overlay.id; selectTool('cursor'); return false; },
     onPressedMoveEnd: ({overlay}) => { recordDrawing(overlay); return false; },
@@ -408,9 +486,17 @@ async function readDrawings(bars, requestId) {
   return {key, rows};
 }
 function clearDrawings() {
+  $('#measurement-readout').hidden = true;
   state.restoring = true;
   try { selectTool('cursor'); chart.removeOverlay(); state.drawings.clear(); state.selected = null; state.drawingKey = ''; }
   finally { state.restoring = false; }
+}
+// A saved endpoint can project onto a different bar date on a weekly or monthly chart.
+function keepMeasurementDates(projected, saved) {
+  projected.points.forEach((point, i) => {
+    point.measuredIndex = point.dataIndex;
+    point.measuredAt = saved.points[i].timestamp;
+  });
 }
 function restoreDrawings(saved) {
   state.restoring = true;
@@ -418,7 +504,9 @@ function restoreDrawings(saved) {
     state.drawingKey = saved.key;
     for (const row of saved.rows) {
       state.drawings.set(row.id, row);
-      chart.createOverlay(drawingOptions(BoardDrawings.project(row, state.data, state.period)), 'candle_pane');
+      const projected = BoardDrawings.project(row, state.data, state.period);
+      if (row.name === 'measurementRuler') keepMeasurementDates(projected, row);
+      chart.createOverlay(drawingOptions(projected), 'candle_pane');
     }
   } finally { state.restoring = false; }
   drawingStatus();
@@ -429,27 +517,64 @@ window.addEventListener('storage', event => {
   clearDrawings();
   restoreDrawings({key, rows:JSON.parse(event.newValue)});
 });
+function renderDrawingLock() {
+  const button = $('#drawing-lock');
+  button.setAttribute('aria-pressed', String(drawingsLocked));
+  button.title = drawingsLocked ? '画图已锁定，点击解锁' : '画图可编辑，点击锁定';
+  for (const control of $$('.drawing-rail [data-tool]:not([data-tool="cursor"]):not([data-tool="measurementRuler"]), #undo-drawing, #delete-drawing, #line-color')) {
+    control.disabled = drawingsLocked;
+  }
+}
+function setDrawingLock(locked) {
+  if (locked === drawingsLocked) return;
+  const saved = {key:state.drawingKey, rows:[...state.drawings.values()]};
+  clearDrawings();
+  drawingsLocked = locked;
+  if (saved.key) restoreDrawings(saved);
+  renderDrawingLock();
+}
+$('#drawing-lock').addEventListener('click', () => {
+  setDrawingLock(!drawingsLocked);
+  localStorage.setItem(drawingLockKey, String(drawingsLocked));
+  toast(drawingsLocked ? '画图已锁定，可拖动查看行情' : '画图已解锁，可新增或调整');
+});
+window.addEventListener('storage', event => {
+  if (event.key === drawingLockKey) setDrawingLock(event.newValue !== 'false');
+});
+renderDrawingLock();
 function deleteDrawing(id) {
   if (!state.drawings.has(id)) return;
   chart.removeOverlay(id);
   forgetDrawing(id);
 }
 function removeSelected() {
+  if (measureId) return selectTool('cursor');
+  if (drawingsLocked) return;
   if (!state.drawings.has(state.selected)) return toast('请先点击要删除的画线');
   deleteDrawing(state.selected);
   toast('已删除画线');
 }
-function selectTool(name) {
+function selectTool(name, keepMeasure = false) {
+  if (drawingsLocked && name !== 'cursor' && name !== 'measurementRuler') return;
+  planTicket.close();
+  if (!keepMeasure) clearMeasure();
   touchDrawing = null;
-  ruler.armed = false; ruler.origin = null; ruler.pointer = null;
+  ruler.armed = false; ruler.origin = null; ruler.end = null; ruler.pointer = null;
+  $('.chart-subbar').classList.remove('measuring');
+  $('#ruler-controls').hidden = true;
   $('#ruler-surface').hidden = true;
   if (state.drawingId) { chart.removeOverlay(state.drawingId); state.drawingId = null; }
   $$('[data-tool]').forEach((button) => button.classList.toggle('active', button.dataset.tool === name));
   if (name !== 'cursor') {
     if (!state.drawingKey || !state.data.length || !$('#error').hidden || !$('#loading').hidden) { selectTool('cursor'); return toast('请先加载行情'); }
     if (name === 'measurementRuler') {
-      ruler.armed = true; sizeRulerSurface(); $('#ruler-surface').hidden = false;
-      toast('按住拖动测量，或依次点击起点、终点；Esc退出'); return;
+      ruler.armed = true; $('#ruler-surface').hidden = false;
+      $('#measurement-readout').hidden = true;
+      $('.chart-subbar').classList.add('measuring');
+      $('#ruler-hint').textContent = '点击起点或拖动';
+      $('#ruler-controls').hidden = false;
+      sizeRulerSurface();
+      return;
     }
     const color = $('#line-color').value;
     const options = { name, extendData: ['fibRetracement', 'fibExtension'].includes(name) ? fibConfig : { fill: true }, styles: { line: { color, size: 1.5 }, polygon: { color: `${color}18`, borderColor: color }, rect: { color: `${color}18`, borderColor: color }, text: { color } } };
@@ -462,6 +587,8 @@ function selectTool(name) {
   }
 }
 function undoDrawing() {
+  if (measureId) return selectTool('cursor');
+  if (drawingsLocked) return;
   if (state.drawingId) return selectTool('cursor');
   const id = [...state.drawings.keys()].pop();
   if (id) deleteDrawing(id); else toast('没有可撤销的画线');
@@ -469,7 +596,7 @@ function undoDrawing() {
 $$('[data-tool]').forEach((button) => button.addEventListener('click', () => selectTool(button.dataset.tool)));
 $('#delete-drawing').addEventListener('click', removeSelected); $('#undo-drawing').addEventListener('click', undoDrawing);
 $('#line-color').addEventListener('input', () => {
-  if (!state.selected) return;
+  if (drawingsLocked || !state.selected) return;
   const color = $('#line-color').value;
   chart.overrideOverlay({ id: state.selected, styles: { line: { color }, polygon: { color: `${color}18`, borderColor: color }, rect: { color: `${color}18`, borderColor: color }, text: { color } } });
   const overlay = chart.getOverlayById(state.selected); if (overlay) { recordDrawing(overlay); }
@@ -478,16 +605,72 @@ document.addEventListener('keydown', (event) => {
   if (event.target.matches('input,textarea,select') || $('dialog[open]')) return;
   if (event.key === 'Escape') selectTool('cursor');
   if (event.altKey && event.key.toLowerCase() === 'r') { event.preventDefault(); selectTool('measurementRuler'); }
+  if (drawingsLocked || ruler.armed) return;
   if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); removeSelected(); }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); undoDrawing(); }
 });
+
+const watchQuotes = new Map();
+const unavailableQuotes = new Set();
+let watchTimer, watchBusy = false, watchAgain = false;
+
+async function refreshWatchQuotes() {
+  clearTimeout(watchTimer);
+  if (document.hidden) return;
+  if (watchBusy) { watchAgain = true; return; }
+  watchBusy = true;
+  const groups = new Map();
+  for (const item of state.watchlist) {
+    if (!['cn','us','fx','crypto'].includes(item.market)) continue;
+    if (!groups.has(item.market)) groups.set(item.market, new Set());
+    groups.get(item.market).add(BoardDrawings.symbolCode(item.market, item.symbol));
+  }
+  const batches = [];
+  for (const [market, symbols] of groups) {
+    const codes = [...symbols], size = market === 'crypto' ? 1 : 40;
+    for (let i = 0; i < codes.length; i += size) batches.push([market, codes.slice(i,i+size)]);
+  }
+  async function worker() {
+    while (batches.length && !document.hidden) {
+      const [market, codes] = batches.shift();
+      const query = new URLSearchParams({market});
+      codes.forEach(code => query.append('symbol', code));
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 16000);
+      let rows = {};
+      try {
+        const res = await fetch('/api/watch-quotes?' + query, {signal:controller.signal, cache:'no-store'});
+        if (res.ok) rows = (await res.json()).quotes || {};
+      } catch { /* Keep the previous snapshot when the feed is unavailable. */ }
+      finally { clearTimeout(timeout); }
+      for (const code of codes) {
+        const key = market + ':' + code, q = rows[code];
+        if (q && Number.isFinite(q.price) && Number.isFinite(q.pct)) {
+          watchQuotes.set(key,q); unavailableQuotes.delete(key);
+        } else unavailableQuotes.add(key);
+      }
+      renderWatchlist();
+    }
+  }
+  try { await Promise.all(Array.from({length:Math.min(3,batches.length)},worker)); }
+  finally {
+    watchBusy = false;
+    if (!document.hidden) watchTimer = setTimeout(refreshWatchQuotes, watchAgain ? 0 : 60000);
+    watchAgain = false;
+  }
+}
+document.addEventListener('visibilitychange', refreshWatchQuotes);
+window.addEventListener('online', refreshWatchQuotes);
 
 function renderWatchlist() {
   const visible = state.watchlist.filter((item) => state.filter === 'all' || item.market === state.filter);
   $('#watchlist').innerHTML = visible.map((item) => {
     const index = state.watchlist.indexOf(item);
-    const hasQuote = Number.isFinite(item.lastPct);
-    return `<div class="watch-row ${symbolKey(item) === symbolKey(state) ? 'selected' : ''}"><button class="watch-item" data-watch="${index}" title="查看${escapeHtml(item.name)}"><span class="watch-icon ${item.market}">${escapeHtml(item.market === 'crypto' ? (item.symbol.startsWith('BTC') ? '₿' : 'Ξ') : item.market === 'fx' ? '⇄' : item.symbol.slice(0, 1))}</span><span class="watch-name"><strong>${escapeHtml(item.symbol)}</strong><small>${escapeHtml(item.name)} · ${marketNames[item.market]}</small></span><span class="watch-quote ${hasQuote ? (direction(item.lastPct)) : ''}">${hasQuote ? `<b>${percentText(item.lastPct)}</b><small>${escapeHtml(item.lastPrice)}</small>` : '<b>—</b>'}</span><span class="watch-arrow">›</span></button><button class="remove-watch" data-remove="${index}" title="移出自选" aria-label="移除${escapeHtml(item.symbol)}">×</button></div>`;
+    const key = symbolKey(item), q = watchQuotes.get(key), failed = unavailableQuotes.has(key);
+    const digits = item.market === 'fx' ? (item.symbol === 'XAUUSD' ? 2 : item.symbol.includes('JPY') ? 3 : 5) : q?.price < 1 ? 6 : 2;
+    const detail = q ? q.source + ' · ' + q.asOf + (failed ? ' · 本轮未更新' : '') : failed ? '报价暂不可用，将自动重试' : '正在获取报价';
+    const quoteHtml = q ? `<b>${percentText(q.pct)}</b><small>${format(q.price,digits)}${failed ? ' · 旧' : ''}</small>` : `<b>—</b><small>${failed ? '暂无报价' : '获取中'}</small>`;
+    return `<div class="watch-row ${symbolKey(item) === symbolKey(state) ? 'selected' : ''}"><button class="watch-item" data-watch="${index}" title="查看${escapeHtml(item.name)}"><span class="watch-icon ${item.market}">${escapeHtml(item.market === 'crypto' ? (item.symbol.startsWith('BTC') ? '₿' : 'Ξ') : item.market === 'fx' ? '⇄' : item.symbol.slice(0, 1))}</span><span class="watch-name"><strong>${escapeHtml(item.symbol)}</strong><small>${escapeHtml(item.name)} · ${marketNames[item.market]}</small></span><span class="watch-quote ${q ? direction(q.pct) : ''}" title="${escapeHtml(detail)}">${quoteHtml}</span><span class="watch-arrow">›</span></button><button class="remove-watch" data-remove="${index}" title="移出自选" aria-label="移除${escapeHtml(item.symbol)}">×</button></div>`;
   }).join('') || '<p class="empty-list">还没有自选，点击右上角＋添加当前品种。</p>';
 }
 function updateWatchlistName() {
@@ -533,7 +716,7 @@ $('#add-watch').addEventListener('click', () => {
   if (!state.meta || !$('#error').hidden || !$('#loading').hidden) return toast('请先成功加载品种');
   if (state.market === 'csv') return toast('CSV品种请在本次会话使用，不能从行情接口重新加载');
   if (state.watchlist.some((item) => symbolKey(item) === symbolKey(state))) return toast('该品种已在自选列表');
-  state.watchlist.push({ market: state.market, symbol: state.symbol, name: state.meta.name }); store.set('watchlist', state.watchlist); renderWatchlist(); toast('已加入自选');
+  state.watchlist.push({ market: state.market, symbol: state.symbol, name: state.meta.name }); store.set('watchlist', state.watchlist); renderWatchlist(); refreshWatchQuotes(); toast('已加入自选');
 });
 $$('[data-filter]').forEach((button) => button.addEventListener('click', () => { state.filter = button.dataset.filter; $$('[data-filter]').forEach((b) => b.classList.toggle('active', b === button)); renderWatchlist(); }));
 
@@ -586,8 +769,10 @@ function fitRange() {
   chart.setBarSpace(Math.max(0.05, Math.min(40, ($('#chart').clientWidth - 155) / count)));
   chart.scrollToRealTime();
 }
+const planTicket = BoardPlanTicket.mount(chart, () => state, () => selectTool('cursor'));
 function display(result, saved, requestId) {
   state.data = result.data; state.meta = result.meta;
+  $('#plan-open').disabled = false;
   updateWatchlistName(); renderWatchlist();
   rememberOpenSymbol();
   const last = state.data.at(-1), prev = state.data.at(-2);
@@ -610,11 +795,97 @@ function display(result, saved, requestId) {
   $('#bar-info').textContent = `${state.data.length}根 · 滚轮缩放 · 拖动平移`;
   $('#anchor').min = state.meta.firstDate; $('#anchor').max = state.meta.lastDate;
 }
+const recentCharts = new Map(), chartRequests = new Map();
+let activeChartKey = null, nearbyTimer, intentTimer;
+function chartQuery(item) {
+  return new URLSearchParams({market:item.market, symbol:item.symbol, period:state.period, anchor:state.anchor}).toString();
+}
+function recentChart(key) {
+  const entry = recentCharts.get(key);
+  if (!entry) return null;
+  recentCharts.delete(key);
+  if (Date.now() >= entry.expires) return null;
+  recentCharts.set(key,entry);
+  return entry.result;
+}
+function fetchChart(key, force = false) {
+  const old = chartRequests.get(key);
+  if (old && !force && !old.controller.signal.aborted) return old.promise;
+  if (old) old.controller.abort();
+  const controller = new AbortController();
+  const req = {controller};
+  req.promise = (async () => {
+    const res = await fetch('/api/history?' + key + (force ? '&refresh=1' : ''), {signal:controller.signal});
+    const result = await res.json();
+    if (!res.ok || !result.data?.length) throw Error(result.error || '未找到有效行情');
+    if (chartRequests.get(key) === req) {
+      const now = Date.now();
+      const expires = result.stale ? now + 5000 : Math.min(now + 60000, result.fetchedAt * 1000 + 300000);
+      recentCharts.delete(key);
+      recentCharts.set(key,{result,expires});
+      while (recentCharts.size > 12) recentCharts.delete(recentCharts.keys().next().value);
+    }
+    return result;
+  })().finally(() => { if (chartRequests.get(key) === req) chartRequests.delete(key); });
+  chartRequests.set(key,req);
+  return req.promise;
+}
+function warmChart(item) {
+  if (!item || item.market === 'csv' || document.hidden || navigator.connection?.saveData) return;
+  const key = chartQuery(item);
+  if (key === activeChartKey || recentChart(key) || chartRequests.size >= 2) return;
+  return fetchChart(key).catch(() => {});
+}
+function warmNearby(requestId) {
+  clearTimeout(nearbyTimer);
+  nearbyTimer = setTimeout(async () => {
+    if (requestId !== state.requestId || state.market === 'csv' || document.hidden) return;
+    const items = state.watchlist.filter(i => state.filter === 'all' || i.market === state.filter);
+    const index = items.findIndex(i => symbolKey(i) === symbolKey(state));
+    for (let offset=1; offset<=Math.min(2,items.length); offset++) {
+      if (requestId !== state.requestId) break;
+      await warmChart(items[(index + offset) % items.length]);
+    }
+  },400);
+}
+function targetForIntent(target) {
+  const button = target.closest('[data-watch],[data-symbol-tab]');
+  if (button?.hasAttribute('data-watch')) return state.watchlist[Number(button.dataset.watch)];
+  return button && openSymbols.find(i => symbolKey(i) === button.dataset.symbolTab);
+}
+for (const container of [$('#watchlist'),$('#symbol-tabs')]) {
+  container.addEventListener('pointerover', e => {
+    clearTimeout(intentTimer);
+    const item=targetForIntent(e.target);
+    if (item) intentTimer=setTimeout(() => warmChart(item),100);
+  });
+  container.addEventListener('pointerleave', () => clearTimeout(intentTimer));
+  container.addEventListener('pointerdown', e => warmChart(targetForIntent(e.target)), {passive:true});
+  container.addEventListener('focusin', e => warmChart(targetForIntent(e.target)));
+}
 async function load(refresh = false) {
+  planTicket.reset();
   const requestId = ++state.requestId;
   state.controller?.abort(); state.controller = new AbortController();
-  clearDrawings(); $('#loading').hidden = false; $('#error').hidden = true; $('#refresh').disabled = true;
-  $('#status-text').textContent = '正在获取行情…'; $('#status-dot').className = 'status-dot';
+  clearTimeout(nearbyTimer);
+  const key = state.market === 'csv' ? null : chartQuery(state);
+  if (activeChartKey !== key) chartRequests.get(activeChartKey)?.controller.abort();
+  activeChartKey = key;
+  const hit = !refresh && key ? recentChart(key) : null;
+  clearDrawings(); $('#loading').hidden = true; $('#error').hidden = true; $('#refresh').disabled = true;
+  let loadingTimer;
+  if (key && !hit) {
+    state.data = []; state.meta = null; chart.clearData();
+    const item = state.watchlist.find(i => symbolKey(i) === symbolKey(state));
+    $('#instrument-code').textContent = state.symbol;
+    $('#instrument-name').textContent = item?.name || state.symbol;
+    $('#last-price').textContent = '—'; $('#last-change').textContent = ''; $('#data-time').textContent = '';
+    $('#bar-info').textContent = ''; $('#source-details').textContent = '';
+    showCandleChange(null, null);
+    $('#measurement-readout').hidden = true;
+    $('#status-text').textContent = '正在载入历史 K 线…'; $('#status-dot').className = 'status-dot';
+    loadingTimer = setTimeout(() => { if (requestId === state.requestId) $('#loading').hidden = false; },240);
+  }
   try {
     let result;
     if (state.market === 'csv') {
@@ -622,9 +893,7 @@ async function load(refresh = false) {
       const data = aggregateCsv(state.csv.bars, state.period, state.anchor);
       result = { data, meta: { name: state.csv.name, symbol: state.symbol, source: '本地CSV', currency: '原始单位', adjustment: '以CSV为准', notice: '用户导入日线；请自行确认复权和数据口径。', firstDate: dateText(state.csv.bars[0].timestamp), lastDate: dateText(state.csv.bars.at(-1).timestamp), rawCount: state.csv.bars.length }, fetchedAt: Date.now() / 1000 };
     } else {
-      const query = new URLSearchParams({ market: state.market, symbol: state.symbol, period: state.period, anchor: state.anchor, refresh: refresh ? '1' : '0' });
-      const response = await fetch(`/api/history?${query}`, { signal: state.controller.signal });
-      result = await response.json(); if (!response.ok) throw new Error(result.error || '行情加载失败');
+      result = hit || await fetchChart(key, refresh);
     }
     if (requestId !== state.requestId) return;
     if (!result.data?.length) throw new Error('未找到有效行情');
@@ -634,14 +903,14 @@ async function load(refresh = false) {
       if (requestId !== state.requestId) return;
       $('#drawing-save').textContent = '画线未载入'; toast(error.message);
     }
-    if (requestId === state.requestId) display(result, saved, requestId);
+    if (requestId === state.requestId) { display(result, saved, requestId); warmNearby(requestId); }
   } catch (error) {
     if (error.name === 'AbortError' || requestId !== state.requestId) return;
     $('#error-text').textContent = error.message; $('#error').hidden = false;
     $('#status-text').textContent = '行情加载失败'; $('#status-dot').className = 'status-dot warn';
     $('#last-price').textContent = '—'; $('#last-change').textContent = '数据未加载'; $('#data-time').textContent = '';
-    state.data = []; state.meta = null; chart.clearData();
-  } finally { if (requestId === state.requestId) { $('#loading').hidden = true; $('#refresh').disabled = false; } }
+    state.data = []; state.meta = null; chart.clearData(); showCandleChange(null,null);
+  } finally { clearTimeout(loadingTimer); if (requestId === state.requestId) { $('#loading').hidden = true; $('#refresh').disabled = false; } }
 }
 let cnSearchTimer, cnSearchController;
 let cnMatches = [], cnShown = 0;
@@ -794,7 +1063,7 @@ $('#settings-form').addEventListener('submit', event => {
 });
 $('#help').addEventListener('click', () => $('#help-dialog').showModal());
 $$('.close-dialog').forEach((button) => button.addEventListener('click', () => { button.closest('dialog').close(); $('#anchor').value = state.anchor; }));
-$('#refresh').addEventListener('click', () => load(true)); $('#retry').addEventListener('click', () => load(true));
+$('#refresh').addEventListener('click', () => { refreshWatchQuotes(); load(true); }); $('#retry').addEventListener('click', () => load(true));
 $$('[data-range]').forEach((button) => button.addEventListener('click', () => { state.range = button.dataset.range; $$('[data-range]').forEach((b) => b.classList.toggle('active', b === button)); fitRange(); }));
 $('#latest').addEventListener('click', () => chart.scrollToRealTime(200));
 function download(url, name) { const link = document.createElement('a'); link.href = url; link.download = name; link.click(); }
@@ -825,5 +1094,5 @@ $('#csv-file').addEventListener('change', async () => {
   } catch (error) { toast(error.message); $('#market').value = state.market; }
   $('#csv-file').value = '';
 });
-flushChanges(); renderOpinions(); refreshOpinions(); syncControls(); hydrateWatchlistNames(); load();
+flushChanges(); renderOpinions(); refreshOpinions(); syncControls(); hydrateWatchlistNames(); refreshWatchQuotes(); load();
 })();

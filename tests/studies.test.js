@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { defaultConfig, movingAverage, calculate, fibonacciLevels, candleChange, measureRange } = require('../public/studies.js');
+const { defaultConfig, movingAverage, calculate, fibonacciLevels, candleChange, candleAmplitude, measureRange } = require('../public/studies.js');
 test('image 2 defaults preserve all seven settings', () => {
   const config = defaultConfig();
   assert.equal(config.defaultType, 'EMA');
@@ -41,4 +41,16 @@ test('ruler keeps signed price change and distinguishes bar intervals from calen
   assert.equal(measureRange({ value: 0 }, { value: 10 }).percentage, null);
   assert.equal(measureRange({ value: 0 }, { value: 10 }).bars, null);
   assert.equal(measureRange({ value: 0 }, { value: 10 }).days, null);
+});
+
+test('amplitude uses the full bar range and the preceding period close', () => {
+  const previous = { close: 80 };
+  assert.equal(candleAmplitude({open:98, high:105, low:95, close:97, count:3}, previous), 12.5);
+  assert.equal(candleAmplitude({high:95, low:95}, previous), 0);
+  for (const invalid of [undefined, {close:0}, {close:NaN}]) {
+    assert.equal(candleAmplitude({high:105,low:95}, invalid), null);
+  }
+  for (const invalid of [{high:90,low:95},{high:NaN, low:95},{}]) {
+    assert.equal(candleAmplitude(invalid,previous), null);
+  }
 });
