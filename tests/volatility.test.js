@@ -42,3 +42,34 @@ test('a disclosure on the closing day resets only the simulation period',()=>{
   const r=measure([...rows,{date:null,eligible:true,stock:133.1,index:100}],[3,20,-20],null,rows.at(-1).date);
   assert.equal(r.covered,1);assert.equal(r.hit,false);
 });
+
+const {projectLimitUps, limitPrice} = require('../public/volatility-math.js');
+test('board prices are compounded and rounded each day, including half cents and one-tick moves',()=>{
+  assert.equal(limitPrice(10.05,10),11.06);
+  assert.equal(limitPrice(0.03,10),0.04);
+  assert.equal(limitPrice(0.01,-10),0.01);
+  for (const [rate,rule,days,trigger,close] of [
+    [10,[3,20,-20],2,120,121],[20,[3,30,-30],2,130,144],[30,[3,40,-40],2,140,169],
+    [10,[10,100,-50],8,200,214.37],[10,[30,200,-70],12,300,313.86]
+  ]) {
+    const rows=series([100]);
+    assert.deepEqual(projectLimitUps(rows,rule,rate),{days,trigger,close,nextTrigger:trigger});
+    assert.equal(rows.length,1);
+  }
+});
+test('roll off the oldest low and distinguish hitting the price from closing at limit up',()=>{
+  const rows=series([10,12,11.99,11.99]),rule=[3,20,-20];
+  assert.equal(measure(rows,rule).upPrice,12);
+  assert.deepEqual(projectLimitUps(rows,rule,10),{days:2,trigger:14.39,close:14.51,nextTrigger:14.39});
+  assert.equal(projectLimitUps(series([100,80]),rule,10).days,2);
+  assert.equal(projectLimitUps(rows,[3,90,-40],10).days,null);
+});
+test('known reset restarts the count even after a hit; simulated day is already included',()=>{
+  const rule=[3,20,-20],rows=series([100,110,121]);
+  assert.equal(projectLimitUps(rows,rule,10).days,0);
+  const event=rows.at(-1).date;
+  assert.equal(projectLimitUps(rows,rule,10,event).days,2);
+  const simulated={stock:133.1,index:100,date:null,eligible:true};
+  assert.equal(projectLimitUps([...rows,simulated],rule,10,event).days,1);
+  assert.equal(projectLimitUps(series([100,110],[100,120]),rule,10).days,2);
+});

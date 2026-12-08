@@ -23,6 +23,30 @@
       upPrice:Math.ceil(Math.min(...candidates.map(x=>x.upPrice))*100-1e-8)/100,
       downPrice:Math.floor(Math.max(...candidates.map(x=>x.downPrice))*100+1e-8)/100};
   }
-  if (typeof module !== 'undefined') module.exports = {measure};
-  else root.CnVolatilityMath = {measure};
+  // Daily A-share limits use the previous close, rounded to cents, with a one-tick minimum move.
+  function limitPrice(close, signedPercent) {
+    const cents = Math.round(close * 100);
+    const rounded = Math.floor((cents * (100 + signedPercent) + 50) / 100);
+    const adjusted = signedPercent > 0 ? Math.max(cents + 1, rounded) : Math.min(cents - 1, rounded);
+    return Math.max(1, adjusted) / 100;
+  }
+
+  function projectLimitUps(rows, rule, dailyLimit, after) {
+    const path = rows.slice(), base = path.at(-1);
+    if (!base || !(base.stock > 0 && base.index > 0 && dailyLimit > 0)) return null;
+    const current = measure(path, rule, null, after);
+    if (current && base.stock >= current.upPrice) return {days:0, trigger:current.upPrice, close:base.stock};
+    let nextTrigger;
+    for (let day = 1; day <= rule[0]; day++) {
+      const stock = limitPrice(path.at(-1).stock, dailyLimit);
+      path.push({stock, index:base.index, date:null, eligible:true});
+      const metric = measure(path, rule, null, after);
+      if (day === 1) nextTrigger = metric.upPrice;
+      if (stock >= metric.upPrice) return {days:day, trigger:metric.upPrice, close:stock, nextTrigger};
+    }
+    return {days:null, nextTrigger};
+  }
+  const api = {measure, limitPrice, projectLimitUps};
+  if (typeof module !== 'undefined') module.exports = api;
+  else root.CnVolatilityMath = api;
 })(globalThis);
