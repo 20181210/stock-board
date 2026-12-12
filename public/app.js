@@ -791,12 +791,12 @@ function display(result, saved, requestId) {
   $('#status-text').textContent = `${state.meta.source}${result.stale ? ' · 离线缓存' : result.cached ? ' · 本地缓存' : ''} · ${warning}`;
   $('#status-text').title = $('#status-text').textContent;
   $('#data-time').textContent = `${state.meta.firstDate} — ${state.meta.lastDate}`;
-  $('#source-details').textContent = `${state.meta.source} · ${state.meta.currency} · ${state.meta.adjustment}\n${state.meta.notice}\n数据范围 ${state.meta.firstDate} — ${state.meta.lastDate}\n${state.meta.rawCount}根日线 → ${state.data.length}根${label()}K线\n获取时间 ${new Date(result.fetchedAt * 1000).toLocaleString('zh-CN')}`;
+  $('#source-details').textContent = `${state.meta.source} · ${state.meta.currency} · ${state.meta.adjustment}\n${state.meta.notice}\n数据范围 ${state.meta.firstDate} — ${state.meta.lastDate}\n${state.meta.rawCount}根${result.intraday ? '基础' : '日'}线 → ${state.data.length}根${label()}K线\n获取时间 ${new Date(result.fetchedAt * 1000).toLocaleString('zh-CN')}`;
   $('#bar-info').textContent = `${state.data.length}根 · 滚轮缩放 · 拖动平移`;
   $('#anchor').min = state.meta.firstDate; $('#anchor').max = state.meta.lastDate;
 }
 const recentCharts = new Map(), chartRequests = new Map();
-let activeChartKey = null, nearbyTimer, intentTimer;
+let activeChartKey = null, nearbyTimer, intentTimer, intradayTimer;
 function chartQuery(item) {
   return new URLSearchParams({market:item.market, symbol:item.symbol, period:state.period, anchor:state.anchor}).toString();
 }
@@ -820,7 +820,7 @@ function fetchChart(key, force = false) {
     if (!res.ok || !result.data?.length) throw Error(result.error || '未找到有效行情');
     if (chartRequests.get(key) === req) {
       const now = Date.now();
-      const expires = result.stale ? now + 5000 : Math.min(now + 60000, result.fetchedAt * 1000 + 300000);
+      const expires = result.stale ? now + 5000 : result.intraday ? now + 30000 : Math.min(now + 60000, result.fetchedAt * 1000 + 300000);
       recentCharts.delete(key);
       recentCharts.set(key,{result,expires});
       while (recentCharts.size > 12) recentCharts.delete(recentCharts.keys().next().value);
@@ -863,7 +863,49 @@ for (const container of [$('#watchlist'),$('#symbol-tabs')]) {
   container.addEventListener('pointerdown', e => warmChart(targetForIntent(e.target)), {passive:true});
   container.addEventListener('focusin', e => warmChart(targetForIntent(e.target)));
 }
+let nightSymbol = '', nightTimer, nightRequest;
+const easternFormat = new Intl.DateTimeFormat('zh-CN',{timeZone:'America/New_York',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+function refreshNight(force = false) {
+  const symbol = state.market === 'us' ? state.symbol : '';
+  if (!force && nightSymbol === symbol) return;
+  clearTimeout(nightTimer);
+  nightRequest?.abort();
+  const changed = nightSymbol !== symbol;
+  nightSymbol = symbol;
+  const box = $('#us-night'), price = $('#us-night-price'), detail = $('#us-night-time');
+  box.hidden = !symbol;
+  if (!symbol) return;
+  if (changed) {price.textContent='查询中…';price.style.color='';detail.textContent='';}
+  if (document.hidden) return;
+  const request = new AbortController(); nightRequest = request;
+  const timeout = setTimeout(()=>request.abort(),15000);
+  (async()=>{
+    try {
+      const res = await fetch('/api/us-overnight?'+new URLSearchParams({symbol}),{signal:request.signal,cache:'no-store'});
+      if (!res.ok) throw Error();
+      const q=await res.json();
+      if (request !== nightRequest || symbol !== nightSymbol) return;
+      price.style.color='';
+      if (q.state === 'quote') {
+        price.textContent = '$'+q.price.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:8})+(q.pct == null ? '' : '  '+percentText(q.pct));
+        if(q.pct != null) price.style.color=changeColor(q.pct);
+        detail.textContent='Nasdaq · 美东 '+easternFormat.format(new Date(q.asOf))+' 成交'+(q.realTime?'':' · 延时报价');
+      } else {
+        price.textContent=({closed:'非夜盘时段',unsupported:'指数无夜盘成交价',unavailable:'暂无本时段成交报价'})[q.state] || '暂无报价';
+        detail.textContent=q.state==='closed'?'Nasdaq · 美东 21:00–次日 03:55':'';
+      }
+    } catch {
+      if (request===nightRequest && symbol===nightSymbol) {price.style.color='';price.textContent='夜盘报价暂不可用';detail.textContent='';}
+    } finally {
+      clearTimeout(timeout);
+      if (request===nightRequest && symbol===nightSymbol && !document.hidden) nightTimer=setTimeout(()=>refreshNight(true),60000);
+    }
+  })();
+}
+document.addEventListener('visibilitychange',()=>refreshNight(true));
+const isIntradayPeriod = (period) => { try { const u = parsePeriod(period).unit; return u === 'm' || u === 'h'; } catch { return false; } };
 async function load(refresh = false) {
+  refreshNight(refresh);
   planTicket.reset();
   const requestId = ++state.requestId;
   state.controller?.abort(); state.controller = new AbortController();
@@ -910,8 +952,17 @@ async function load(refresh = false) {
     $('#status-text').textContent = '行情加载失败'; $('#status-dot').className = 'status-dot warn';
     $('#last-price').textContent = '—'; $('#last-change').textContent = '数据未加载'; $('#data-time').textContent = '';
     state.data = []; state.meta = null; chart.clearData(); showCandleChange(null,null);
-  } finally { clearTimeout(loadingTimer); if (requestId === state.requestId) { $('#loading').hidden = true; $('#refresh').disabled = false; } }
+  } finally {
+    clearTimeout(loadingTimer);
+    clearTimeout(intradayTimer);
+    if (requestId === state.requestId) { $('#loading').hidden = true; $('#refresh').disabled = false; }
+    // Keep intraday charts live while the tab is visible: re-fetch once a minute.
+    if (requestId === state.requestId && state.data.length && state.market !== 'csv' && isIntradayPeriod(state.period) && !document.hidden) {
+      intradayTimer = setTimeout(() => load(true), 60000);
+    }
+  }
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state.market !== 'csv' && isIntradayPeriod(state.period)) load(true); });
 let cnSearchTimer, cnSearchController;
 let cnMatches = [], cnShown = 0;
 const cnBox = $('#cn-suggestions');
@@ -1001,6 +1052,8 @@ $('#symbol-form').addEventListener('submit', (event) => {
 });
 $('#market').addEventListener('change', () => { const market = $('#market').value; if (market === 'csv') return $('#csv-file').click(); state.market = market; state.symbol = defaults.find((item) => item.market === market).symbol; syncControls(); load(); });
 const standardPeriods = [
+  { title: '分', values: ['1m', '5m', '15m', '30m'] },
+  { title: '时', values: ['1h', '2h', '4h'] },
   { title: '天', values: ['1', '2', '3', '5', '10'] },
   { title: '周', values: ['W', '2W', '3W'] },
   { title: '月', values: ['M', '3M', '6M', '12M'] },
@@ -1012,7 +1065,7 @@ const isStandardPeriod = (value) => standardPeriods.some((group) => group.values
 if (!isStandardPeriod(state.period) && !customPeriods.includes(state.period)) customPeriods.push(state.period);
 function renderPeriods() {
   const groups = [...standardPeriods, ...(customPeriods.length ? [{ title: '自定义', values: [...new Set(customPeriods)] }] : [])];
-  $('#period-options').innerHTML = groups.map((group) => `<section class="period-group"><h3>${group.title}</h3>${group.values.map((value) => `<div class="period-row"><button data-period="${value}" class="period-option ${state.period === value ? 'active' : ''}" ${state.period === value ? 'aria-current="true"' : ''}>${label(value).replace(/(日|周|月)$/, ' $1')}<span aria-hidden="true">${state.period === value ? '✓' : ''}</span></button>${group.title === '自定义' ? `<button class="remove-period" data-remove-period="${value}" aria-label="移除${label(value)}自定义周期" title="移除自定义周期">×</button>` : ''}</div>`).join('')}</section>`).join('');
+  $('#period-options').innerHTML = groups.map((group) => `<section class="period-group"><h3>${group.title}</h3>${group.values.map((value) => `<div class="period-row"><button data-period="${value}" class="period-option ${state.period === value ? 'active' : ''}" ${state.period === value ? 'aria-current="true"' : ''}>${label(value).replace(/(日|周|月|分|时)$/, ' $1')}<span aria-hidden="true">${state.period === value ? '✓' : ''}</span></button>${group.title === '自定义' ? `<button class="remove-period" data-remove-period="${value}" aria-label="移除${label(value)}自定义周期" title="移除自定义周期">×</button>` : ''}</div>`).join('')}</section>`).join('');
 }
 function closePeriodMenu(focus = false) {
   $('#period-menu').hidden = true; $('#period-toggle').setAttribute('aria-expanded', 'false');
@@ -1035,8 +1088,8 @@ $('#period-options').addEventListener('click', (event) => {
 $('#add-period').addEventListener('click', () => { closePeriodMenu(); $('#custom-period-dialog').showModal(); $('#custom-count').focus(); $('#custom-count').select(); });
 $('#custom-unit').addEventListener('change', () => {
   const unit = $('#custom-unit').value;
-  $('#custom-count').max = { D: 250, W: 52, M: 120 }[unit];
-  $('#custom-period-hint').textContent = { D: '1–250个交易日；跳过休市日。', W: '1–52个自然周；每周从周一开始。', M: '1–120个自然月；3月为季度，12月为年线。' }[unit];
+  $('#custom-count').max = { m: 240, h: 12, D: 250, W: 52, M: 120 }[unit];
+  $('#custom-period-hint').textContent = { m: '1–240分钟；按整点对齐聚合，午休/隔夜自动留空。', h: '1–12小时；从分钟基础K线合成。', D: '1–250个交易日；跳过休市日。', W: '1–52个自然周；每周从周一开始。', M: '1–120个自然月；3月为季度，12月为年线。' }[unit];
 });
 $('#period-form').addEventListener('submit', (event) => {
   event.preventDefault();

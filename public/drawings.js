@@ -82,7 +82,7 @@
       if (parts[0] === 'fib') parts.shift();
       if (parts[0] !== market || symbolCode(market, parts[1] || '') !== symbolCode(market, symbol)) continue;
       const [period, anchor] = parts.slice(2);
-      const scoped = /^(\d+[WM]?|W|M)$/.test(period || '');
+      const scoped = /^(\d+[mhWM]?|[WM])$/.test(period || '');
       for (const row of JSON.parse(storage.getItem(key)) || []) {
         if (!row?.id || !Array.isArray(row.points)) continue;
         if (!found.has(row.id)) found.set(row.id, []);

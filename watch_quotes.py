@@ -5,6 +5,9 @@ import math
 import re
 import time
 from functools import lru_cache
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 from cn_catalog import canonical
 from market import fetch
@@ -79,3 +82,74 @@ def quotes(market, symbols):
         return {}
     batch = _short_quotes(market, tuple(sorted(set(codes.values()))), int(time.time() // 30))
     return {s: batch[code] for s, code in codes.items() if code in batch}
+
+NEW_YORK = ZoneInfo("America/New_York")
+US_INDICES = {"NDX", "IXIC", "SPX", "INX", "DJI"}
+
+
+def night_session(moment):
+    local = moment.astimezone(NEW_YORK)
+    minute = local.hour * 60 + local.minute
+    if minute >= 21 * 60:
+        start = local.date()
+    elif minute < 3 * 60 + 55:
+        start = local.date() - dt.timedelta(days=1)
+    else:
+        return None
+    return start if start.weekday() in (6, 0, 1, 2, 3) else None
+
+
+def night_snapshot(data, symbol, now):
+    if data.get("symbol") != symbol or data.get("marketStatus") != "Global Trading Session":
+        return None
+    trade = data.get("primaryData") or {}
+    try:
+        stamp = dt.datetime.strptime(trade["lastTradeTimestamp"], "%b %d, %Y %I:%M %p ET").replace(tzinfo=NEW_YORK)
+        session = night_session(now)
+        if session is None or night_session(stamp) != session or stamp > now:
+            return None
+        price = float(trade["lastSalePrice"].replace("$", "").replace(",", ""))
+        if not math.isfinite(price) or price <= 0:
+            return None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+    percent = str(trade.get("percentageChange", ""))
+    pct = float(percent[:-1]) if re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?)%", percent) else None
+    return dict(price=price, pct=pct, asOf=stamp.isoformat(), realTime=trade.get("isRealTime") is True)
+
+
+@lru_cache(maxsize=256)
+def _night_data(symbol, bucket):
+    for asset in ("stocks", "etf"):
+        url = f"https://api.nasdaq.com/api/quote/{symbol}/info?assetclass={asset}"
+        try:
+            with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}), timeout=5) as response:
+                payload = json.load(response)
+        except HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise
+        except (ValueError, UnicodeError) as exc:
+            raise OSError("Invalid Nasdaq response") from exc
+        if not isinstance(payload, dict):
+            raise OSError("Invalid Nasdaq response")
+        data = payload.get("data")
+        if data and data.get("symbol") == symbol:
+            return data
+        if (payload.get("status") or {}).get("rCode") not in (200, 400, 404):
+            raise OSError("Nasdaq quote unavailable")
+    return {}
+
+
+def us_overnight(raw):
+    symbol = re.sub(r"\.(OQ|N)$", "", raw.strip().upper())
+    if not re.fullmatch(r"\.?[A-Z][A-Z0-9.\-]{0,19}", symbol):
+        raise ValueError("美股代码无效")
+    if symbol.startswith(".") or symbol in US_INDICES:
+        return {"state": "unsupported"}
+    now = dt.datetime.now(dt.timezone.utc)
+    if night_session(now) is None:
+        return {"state": "closed"}
+    data = _night_data(symbol, int(now.timestamp() // 60))
+    row = night_snapshot(data, symbol, dt.datetime.now(dt.timezone.utc))
+    return {"state": "quote", **row} if row else {"state": "unavailable"}

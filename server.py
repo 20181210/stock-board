@@ -11,8 +11,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
-from watch_quotes import quotes
-from market import aggregate, load_market, cn_stock_name, cn_realtime_bar, us_stock_name
+from watch_quotes import quotes, us_overnight
+from market import (aggregate, load_market, load_intraday, is_intraday, intraday_base,
+                    period_minutes, parse_period, cn_stock_name, cn_realtime_bar, us_stock_name)
 from cn_volatility import snapshot as cn_volatility_snapshot
 from cn_catalog import canonical, search as cn_suggest
 
@@ -143,12 +144,18 @@ def set_opinion_voided(opinion_id, voided):
     raise ValueError("未找到该观点")
 
 
-def history(market, symbol, refresh=False):
+def history(market, symbol, period="1", refresh=False):
     # Never use an untrusted symbol as a path.
     import hashlib
+    intraday = is_intraday(period)
     identity = market + ":" + symbol
+    if intraday:
+        unit, size = parse_period(period)
+        base = intraday_base(market, period_minutes(unit, size))
+        identity += ":intraday:" + str(base)
     key = hashlib.sha256(identity.encode()).hexdigest()
     path = CACHE / (key + ".json")
+    ttl = 45 if intraday else 300
     with LOCK:
         gate = LOCKS.setdefault(key, threading.Lock())
     with gate:
@@ -158,16 +165,19 @@ def history(market, symbol, refresh=False):
                 saved = json.loads(path.read_text(encoding="utf-8"))
             except (ValueError, OSError):
                 pass
-        if saved and saved.get("schema") == 3 and not refresh and time.time() - saved["fetchedAt"] < 300:
+        if saved and saved.get("schema") == 3 and not refresh and time.time() - saved["fetchedAt"] < ttl:
             return dict(saved, cached=True, stale=False)
         try:
-            bars, meta = load_market(market, symbol)
+            if intraday:
+                bars, meta = load_intraday(market, symbol, base)
+            else:
+                bars, meta = load_market(market, symbol)
             if not bars:
                 raise ValueError("数据源未返回有效K线，请检查代码")
             # Each response is kept intact, so adjustment changes cannot mix
             # historical price bases. Multi-day grouping uses an explicit anchor.
             # Schema 3 adds canonical Chinese names for A-share codes.
-            result = dict(bars=bars, meta=meta, fetchedAt=time.time(), schema=3)
+            result = dict(bars=bars, meta=meta, fetchedAt=time.time(), schema=3, intraday=intraday)
             CACHE.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(".tmp")
             temporary.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
@@ -206,6 +216,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": str(error)}, 400)
             except Exception:
                 return self.send_json({"error": "报价源暂时不可用"}, 502)
+        if parsed.path == "/api/us-overnight":
+            symbol = parse_qs(parsed.query).get("symbol", [""])[0]
+            try:
+                return self.send_json(us_overnight(symbol))
+            except ValueError:
+                return self.send_json({"error": "代码或报价格式无效"}, 400)
+            except OSError:
+                return self.send_json({"error": "夜盘报价源暂时不可用"}, 502)
         if parsed.path == "/api/health":
             return self.send_json({"ok": True, "app": "free-chart"})
         if parsed.path == "/api/state":
@@ -251,16 +269,22 @@ class Handler(BaseHTTPRequestHandler):
             market, symbol = get("market", "us"), get("symbol", "AAPL").strip()[:32]
             if market not in ("us", "cn", "fx", "crypto"):
                 return self.send_json({"error": "不支持的市场"}, 400)
+            period, anchor = get("period", "1"), get("anchor", "2025-01-01")
             try:
-                result = history(market, symbol, get("refresh", "0") == "1")
+                parse_period(period)
+            except ValueError as error:
+                return self.send_json({"error": str(error)}, 400)
+            try:
+                result = history(market, symbol, period, get("refresh", "0") == "1")
                 bars = list(result["bars"])
-                if market == "cn":
+                # The provisional daily realtime bar only belongs on daily views;
+                # intraday feeds already carry the latest in-session bar.
+                if market == "cn" and not result.get("intraday"):
                     realtime = cn_realtime_bar(symbol)
                     if realtime and realtime["timestamp"] > bars[-1]["timestamp"]:
                         bars.append(realtime)
                         result["warning"] = "当天K线由腾讯实时行情临时补全，收盘后请以历史数据为准。"
                         result["realtime"] = True
-                period, anchor = get("period", "1"), get("anchor", "2025-01-01")
                 result["data"] = aggregate(bars, period, anchor)
                 result["meta"] = dict(result["meta"], firstDate=dt.datetime.fromtimestamp(bars[0]["timestamp"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d"),
                     lastDate=dt.datetime.fromtimestamp(bars[-1]["timestamp"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d"),

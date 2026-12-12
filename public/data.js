@@ -27,16 +27,19 @@ function parseCsv(text) {
   return [...bars.values()].sort((a, b) => a.timestamp - b.timestamp);
 }
 function parsePeriod(period) {
-  const match = /^(\d*)([WM]?)$/.exec(String(period));
+  const match = /^(\d*)([mhWM]?)$/.exec(String(period));
   if (!match || (!match[1] && !match[2])) throw new Error('无效周期');
-  const unit = match[2] || 'D', size = Number(match[1] || 1), maximum = { D: 250, W: 52, M: 120 }[unit];
-  if (!Number.isInteger(size) || size < 1 || size > maximum) throw new Error(`周期范围：1–250日、1–52周、1–120月`);
-  return { unit, size, key: unit === 'D' ? String(size) : `${size === 1 ? '' : size}${unit}` };
+  const unit = match[2] || 'D', size = Number(match[1] || 1), maximum = { m: 240, h: 12, D: 250, W: 52, M: 120 }[unit];
+  if (!Number.isInteger(size) || size < 1 || size > maximum) throw new Error(`周期范围：1–240分、1–12时、1–250日、1–52周、1–120月`);
+  return { unit, size, key: unit === 'D' ? String(size) : (unit === 'm' || unit === 'h' ? `${size}${unit}` : `${size === 1 ? '' : size}${unit}`) };
 }
-function periodLabel(period) { const { unit, size } = parsePeriod(period); return `${size}${{ D: '日', W: '周', M: '月' }[unit]}`; }
+function periodLabel(period) { const { unit, size } = parsePeriod(period); return `${size}${{ m: '分', h: '时', D: '日', W: '周', M: '月' }[unit]}`; }
 function aggregateCsv(bars, period, anchor) {
   const { unit, size } = parsePeriod(period), anchorTime = Date.parse(`${anchor}T00:00:00Z`);
   if (!bars.length) return [];
+  // CSV import only carries daily bars; minute/hour periods cannot be synthesized,
+  // so show the raw daily bars unchanged instead of mislabeling N-day groups.
+  if (unit === 'm' || unit === 'h') return bars.map((bar) => ({ ...bar, count: 1, endTimestamp: bar.timestamp }));
   if (unit === 'D' && size > 1 && (!Number.isFinite(anchorTime) || anchorTime < bars[0].timestamp || anchorTime > bars.at(-1).timestamp)) throw new Error('对齐日期不在CSV数据范围内，请在周期设置里调整');
   const anchorIndex = bars.findIndex((bar) => bar.timestamp >= anchorTime), groups = new Map();
   bars.forEach((bar, index) => {
