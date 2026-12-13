@@ -137,16 +137,23 @@ const chart = klinecharts.init('chart', { locale: 'zh-CN', timezone: 'UTC', styl
   overlay: { line: { color: '#66b8ff', size: 1.5 }, polygon: { color: '#66b8ff18', borderColor: '#66b8ff', borderSize: 1 }, rect: { color: '#66b8ff18', borderColor: '#66b8ff', borderSize: 1 } },
 } });
 applyPriceColors();
-chart.setOffsetRightDistance(65);
+const defaultRightGap = 65;
+chart.setOffsetRightDistance(defaultRightGap);
 new ResizeObserver(() => chart.resize()).observe($('#chart'));
 function setSidebarCollapsed(collapsed) {
   $('.workspace').classList.toggle('sidebar-collapsed', collapsed);
   $('#sidebar-toggle').setAttribute('aria-expanded', String(!collapsed));
   $('#sidebar-toggle').textContent = collapsed ? '自选' : '收起';
   store.set('sidebar-collapsed', collapsed);
-  setTimeout(() => { chart.resize(); fitRange(); }, 180);
+  setTimeout(() => chart.resize(), 180);
 }
+// Start at the saved sidebar width before measuring the default candle spacing.
+const workspace = $('.workspace');
+workspace.style.transition = 'none';
 setSidebarCollapsed(store.get('sidebar-collapsed', true));
+chart.resize();
+void workspace.offsetWidth;
+workspace.style.transition = '';
 $('#sidebar-toggle').addEventListener('click', () => setSidebarCollapsed(!$('.workspace').classList.contains('sidebar-collapsed')));
 function percentText(value) { return value == null ? '—' : `${value > 0 ? '+' : ''}${value.toFixed(2)}%`; }
 function changeColor(value) { const c = priceColors(); return value > 0 ? c.upColor : value < 0 ? c.downColor : c.noChangeColor; }
@@ -766,20 +773,57 @@ function syncControls() {
 function fitRange() {
   if (!state.data.length) return;
   const count = state.range === 'all' ? state.data.length : Math.min(Number(state.range), state.data.length);
-  chart.setBarSpace(Math.max(0.05, Math.min(40, ($('#chart').clientWidth - 155) / count)));
+  const width = chart.getDom('candle_pane','main').clientWidth;
+  chart.setBarSpace(Math.max(1, Math.min(50, (width - defaultRightGap) / count)));
   chart.scrollToRealTime();
 }
 const planTicket = BoardPlanTicket.mount(chart, () => state, () => selectTool('cursor'));
-function display(result, saved, requestId) {
+const barFields = ['timestamp','open','high','low','close','volume','turnover','endTimestamp','count'];
+function sameBar(a,b) { return a === b || barFields.every(k => a[k] === b[k]); }
+function refreshBars(next) {
+  const old = chart.getDataList();
+  const last = old.length - 1;
+  if (last >= 0 && next.length >= old.length && next.length <= old.length + 1 &&
+      old[last].timestamp === next[last].timestamp && old.every((bar,i) => i === last || sameBar(bar,next[i]))) {
+    if (!sameBar(old[last],next[last])) chart.updateData(next[last]);
+    if (next.length > last + 1) chart.updateData(next[last + 1]);
+    return;
+  }
+  // The feed may revise older candles or shift the history window.
+  const range = chart.getVisibleRange();
+  const nearLatest = range.to >= old.length;
+  const anchor = old[nearLatest ? last : Math.min(last,Math.max(0,range.to - 1))];
+  const options = {paneId:'candle_pane'};
+  const x = anchor && chart.convertToPixel({timestamp:anchor.timestamp},options).x;
+  chart.applyNewData(next.slice(), false);
+  if (Number.isFinite(x)) {
+    const timestamp = nearLatest ? next.at(-1).timestamp : anchor.timestamp;
+    const after = chart.convertToPixel({timestamp},options).x;
+    if (Number.isFinite(after)) chart.scrollByDistance(x - after);
+  }
+  for (const row of state.drawings.values()) {
+    const projected = BoardDrawings.project(row,next,state.period);
+    if (row.name === 'measurementRuler') keepMeasurementDates(projected,row);
+    chart.overrideOverlay({id:row.id,points:projected.points});
+  }
+}
+function display(result, saved, preserve) {
   state.data = result.data; state.meta = result.meta;
   $('#plan-open').disabled = false;
   updateWatchlistName(); renderWatchlist();
   rememberOpenSymbol();
   const last = state.data.at(-1), prev = state.data.at(-2);
-  showCandleChange(last, prev); $('#measurement-readout').hidden = true;
+  showCandleChange(last, prev);
+  if (!preserve) $('#measurement-readout').hidden = true;
   const decimals = state.market === 'fx' ? (state.symbol === 'XAUUSD' ? 2 : state.symbol.includes('JPY') ? 3 : 5) : last.close < 1 ? 6 : 2;
   chart.setPriceVolumePrecision(decimals, state.market === 'crypto' ? 4 : 0);
-  chart.applyNewData(state.data, false, () => { if (requestId !== state.requestId) return; fitRange(); if (saved) restoreDrawings(saved); });
+  if (preserve) refreshBars(state.data);
+  else {
+    chart.applyNewData(state.data.slice(), false);
+    chart.setStyles({yAxis:{type:chart.getStyles().yAxis.type}});
+    fitRange();
+  }
+  if (saved) restoreDrawings(saved);
   $('#instrument-name').textContent = state.meta.name; $('#instrument-code').textContent = state.meta.symbol;
   $('#last-price').textContent = format(last.close, decimals);
   const change = prev ? last.close - prev.close : null;
@@ -796,6 +840,7 @@ function display(result, saved, requestId) {
   $('#anchor').min = state.meta.firstDate; $('#anchor').max = state.meta.lastDate;
 }
 const recentCharts = new Map(), chartRequests = new Map();
+let displayedKey = null, displayedCsv = null;
 let activeChartKey = null, nearbyTimer, intentTimer, intradayTimer;
 function chartQuery(item) {
   return new URLSearchParams({market:item.market, symbol:item.symbol, period:state.period, anchor:state.anchor}).toString();
@@ -803,17 +848,17 @@ function chartQuery(item) {
 function recentChart(key) {
   const entry = recentCharts.get(key);
   if (!entry) return null;
-  recentCharts.delete(key);
   if (Date.now() >= entry.expires) return null;
+  recentCharts.delete(key);
   recentCharts.set(key,entry);
   return entry.result;
 }
 function fetchChart(key, force = false) {
   const old = chartRequests.get(key);
-  if (old && !force && !old.controller.signal.aborted) return old.promise;
+  if (old && (!force || old.force) && !old.controller.signal.aborted) return old.promise;
   if (old) old.controller.abort();
   const controller = new AbortController();
-  const req = {controller};
+  const req = {controller, force};
   req.promise = (async () => {
     const res = await fetch('/api/history?' + key + (force ? '&refresh=1' : ''), {signal:controller.signal});
     const result = await res.json();
@@ -906,17 +951,25 @@ document.addEventListener('visibilitychange',()=>refreshNight(true));
 const isIntradayPeriod = (period) => { try { const u = parsePeriod(period).unit; return u === 'm' || u === 'h'; } catch { return false; } };
 async function load(refresh = false) {
   refreshNight(refresh);
-  planTicket.reset();
+  clearTimeout(intradayTimer);
   const requestId = ++state.requestId;
   state.controller?.abort(); state.controller = new AbortController();
   clearTimeout(nearbyTimer);
   const key = state.market === 'csv' ? null : chartQuery(state);
   if (activeChartKey !== key) chartRequests.get(activeChartKey)?.controller.abort();
   activeChartKey = key;
+  const viewKey = key || chartQuery(state);
+  const sameView = () => displayedKey === viewKey && (key || displayedCsv === state.csv) && state.data.length > 0;
   const hit = !refresh && key ? recentChart(key) : null;
-  clearDrawings(); $('#loading').hidden = true; $('#error').hidden = true; $('#refresh').disabled = true;
+  const preview = !sameView() && key && recentCharts.get(key)?.result;
+  if (!sameView()) {
+    planTicket.reset();
+    clearDrawings();
+    displayedKey = null;
+  }
+  $('#loading').hidden = true; $('#error').hidden = true; $('#refresh').disabled = true;
   let loadingTimer;
-  if (key && !hit) {
+  if (!sameView() && key) {
     state.data = []; state.meta = null; chart.clearData();
     const item = state.watchlist.find(i => symbolKey(i) === symbolKey(state));
     $('#instrument-code').textContent = state.symbol;
@@ -928,7 +981,33 @@ async function load(refresh = false) {
     $('#status-text').textContent = '正在载入历史 K 线…'; $('#status-dot').className = 'status-dot';
     loadingTimer = setTimeout(() => { if (requestId === state.requestId) $('#loading').hidden = false; },240);
   }
+  async function show(result) {
+    if (requestId !== state.requestId) return;
+    if (!result.data?.length) throw Error('未找到有效行情');
+    const preserve = sameView();
+    let saved;
+    if (!preserve || !state.drawingKey) {
+      try { saved = await readDrawings(result.data, requestId); }
+      catch (error) {
+        if (requestId !== state.requestId) return;
+        $('#drawing-save').textContent = '画线未载入'; toast(error.message);
+      }
+    }
+    if (requestId !== state.requestId) return;
+    display(result,saved,preserve);
+    displayedKey = viewKey;
+    displayedCsv = state.market === 'csv' ? state.csv : null;
+    clearTimeout(loadingTimer);
+    $('#loading').hidden = true;
+  }
+  function updating() {
+    $('#status-text').textContent = '正在更新行情，当前显示上次数据…';
+    $('#status-dot').className = 'status-dot';
+  }
   try {
+    if (preview && !hit) await show(preview);
+    if (requestId !== state.requestId) return;
+    if (sameView() && !hit) updating();
     let result;
     if (state.market === 'csv') {
       if (!state.csv) throw new Error('请先导入CSV文件');
@@ -938,23 +1017,22 @@ async function load(refresh = false) {
       result = hit || await fetchChart(key, refresh);
     }
     if (requestId !== state.requestId) return;
-    if (!result.data?.length) throw new Error('未找到有效行情');
-    let saved;
-    try { saved = await readDrawings(result.data, requestId); }
-    catch (error) {
-      if (requestId !== state.requestId) return;
-      $('#drawing-save').textContent = '画线未载入'; toast(error.message);
-    }
-    if (requestId === state.requestId) { display(result, saved, requestId); warmNearby(requestId); }
+    await show(result);
+    if (requestId === state.requestId) warmNearby(requestId);
   } catch (error) {
     if (error.name === 'AbortError' || requestId !== state.requestId) return;
+    if (sameView()) {
+      $('#status-text').textContent = '行情更新失败，已保留上次数据 · ' + error.message;
+      $('#status-text').title = $('#status-text').textContent;
+      $('#status-dot').className = 'status-dot warn';
+      return;
+    }
     $('#error-text').textContent = error.message; $('#error').hidden = false;
     $('#status-text').textContent = '行情加载失败'; $('#status-dot').className = 'status-dot warn';
     $('#last-price').textContent = '—'; $('#last-change').textContent = '数据未加载'; $('#data-time').textContent = '';
     state.data = []; state.meta = null; chart.clearData(); showCandleChange(null,null);
   } finally {
     clearTimeout(loadingTimer);
-    clearTimeout(intradayTimer);
     if (requestId === state.requestId) { $('#loading').hidden = true; $('#refresh').disabled = false; }
     // Keep intraday charts live while the tab is visible: re-fetch once a minute.
     if (requestId === state.requestId && state.data.length && state.market !== 'csv' && isIntradayPeriod(state.period) && !document.hidden) {
@@ -962,7 +1040,10 @@ async function load(refresh = false) {
     }
   }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && state.market !== 'csv' && isIntradayPeriod(state.period)) load(true); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(intradayTimer);
+  else if (state.market !== 'csv' && isIntradayPeriod(state.period)) load(true);
+});
 let cnSearchTimer, cnSearchController;
 let cnMatches = [], cnShown = 0;
 const cnBox = $('#cn-suggestions');
@@ -1117,7 +1198,18 @@ $('#settings-form').addEventListener('submit', event => {
 $('#help').addEventListener('click', () => $('#help-dialog').showModal());
 $$('.close-dialog').forEach((button) => button.addEventListener('click', () => { button.closest('dialog').close(); $('#anchor').value = state.anchor; }));
 $('#refresh').addEventListener('click', () => { refreshWatchQuotes(); load(true); }); $('#retry').addEventListener('click', () => load(true));
-$$('[data-range]').forEach((button) => button.addEventListener('click', () => { state.range = button.dataset.range; $$('[data-range]').forEach((b) => b.classList.toggle('active', b === button)); fitRange(); }));
+function setRange(range) {
+  state.range = range;
+  for (const b of $$('[data-range]')) b.classList.toggle('active', b.dataset.range === range);
+  fitRange();
+}
+$$('[data-range]').forEach(b => b.addEventListener('click', () => setRange(b.dataset.range)));
+$('#reset-view').addEventListener('click', () => {
+  if (!state.data.length) return;
+  chart.setStyles({yAxis:{type:chart.getStyles().yAxis.type}});
+  chart.setOffsetRightDistance(defaultRightGap);
+  setRange('120');
+});
 $('#latest').addEventListener('click', () => chart.scrollToRealTime(200));
 function download(url, name) { const link = document.createElement('a'); link.href = url; link.download = name; link.click(); }
 $('#screenshot').addEventListener('click', () => {
