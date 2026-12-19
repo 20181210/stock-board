@@ -1,5 +1,6 @@
 """Chart server. Run: python server.py"""
 import argparse
+import bisect
 import datetime as dt
 import gzip
 import json
@@ -144,6 +145,37 @@ def set_opinion_voided(opinion_id, voided):
     raise ValueError("未找到该观点")
 
 
+# Keep source candles, never pre-aggregated samples. A longer rolling window
+# improves long EMA warm-up without injecting synthetic or differently adjusted bars.
+MAX_NATIVE = 24000
+MAX_CHART = 5000
+
+
+def merge_intraday(saved, incoming, base):
+    if not saved or not saved.get("intraday") or saved.get("schema") not in (3, 4):
+        return incoming
+    if saved.get("meta", {}).get("baseMinutes", base) != base:
+        return incoming
+    older = saved.get("bars") or []
+    if not older or not incoming:
+        return incoming
+    if incoming[-1]["timestamp"] < older[-1]["timestamp"]:
+        raise ValueError("分时数据源返回的时间落后于缓存")
+    if incoming[0]["timestamp"] <= older[0]["timestamp"]:
+        return incoming[-MAX_NATIVE:]
+    # Require a real overlap and a consistent price basis. If the feed has
+    # advanced beyond our cache, do not bridge a hole with phantom candles.
+    start = incoming[0]["timestamp"]
+    cut = bisect.bisect_left(older, start, key=lambda b: b["timestamp"])
+    if cut == len(older) or older[cut]["timestamp"] != start:
+        return incoming
+    shared = [(a, b) for a, b in zip(older[cut:cut+16], incoming)
+              if a["timestamp"] == b["timestamp"] and a["timestamp"] < older[-1]["timestamp"]]
+    if any(abs(a["close"] / b["close"] - 1) > 0.005 for a, b in shared):
+        return incoming
+    return (older[:cut] + incoming)[-MAX_NATIVE:]
+
+
 def history(market, symbol, period="1", refresh=False):
     # Never use an untrusted symbol as a path.
     import hashlib
@@ -156,6 +188,7 @@ def history(market, symbol, period="1", refresh=False):
     key = hashlib.sha256(identity.encode()).hexdigest()
     path = CACHE / (key + ".json")
     ttl = 45 if intraday else 300
+    schema = 4 if intraday else 3
     with LOCK:
         gate = LOCKS.setdefault(key, threading.Lock())
     with gate:
@@ -165,26 +198,33 @@ def history(market, symbol, period="1", refresh=False):
                 saved = json.loads(path.read_text(encoding="utf-8"))
             except (ValueError, OSError):
                 pass
-        if saved and saved.get("schema") == 3 and not refresh and time.time() - saved["fetchedAt"] < ttl:
+        if saved and saved.get("schema") == schema and not refresh and time.time() - saved["fetchedAt"] < ttl:
             return dict(saved, cached=True, stale=False)
         try:
             if intraday:
-                bars, meta = load_intraday(market, symbol, base)
+                recent = (saved or {}).get("bars") or []
+                incremental = (market == "crypto" and len(recent) >= 3000 and
+                               time.time()*1000 - recent[-1]["timestamp"] < base*60000*950)
+                bars, meta = load_intraday(market, symbol, base, incremental=incremental)
+                bars = merge_intraday(saved, bars, base)
+                meta.update(baseMinutes=base)
             else:
                 bars, meta = load_market(market, symbol)
             if not bars:
                 raise ValueError("数据源未返回有效K线，请检查代码")
-            # Each response is kept intact, so adjustment changes cannot mix
-            # historical price bases. Multi-day grouping uses an explicit anchor.
-            # Schema 3 adds canonical Chinese names for A-share codes.
-            result = dict(bars=bars, meta=meta, fetchedAt=time.time(), schema=3, intraday=intraday)
+            result = dict(bars=bars, meta=meta, fetchedAt=time.time(), schema=schema, intraday=intraday)
             CACHE.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(".tmp")
             temporary.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
             temporary.replace(path)
             return dict(result, cached=False, stale=False)
         except Exception as error:
-            if saved:
+            if saved and saved.get("bars"):
+                if intraday:
+                    oldmeta = dict(saved["meta"], baseMinutes=base)
+                    if saved.get("schema") != schema:
+                        oldmeta["notice"] = "旧缓存已按交易时段重新分组，等待数据源更新。"
+                    saved = dict(saved, meta=oldmeta)
                 return dict(saved, cached=True, stale=True, warning="数据源连接失败，正在显示上次缓存：" + str(error))
             raise
 
@@ -285,9 +325,19 @@ class Handler(BaseHTTPRequestHandler):
                         bars.append(realtime)
                         result["warning"] = "当天K线由腾讯实时行情临时补全，收盘后请以历史数据为准。"
                         result["realtime"] = True
-                result["data"] = aggregate(bars, period, anchor)
-                result["meta"] = dict(result["meta"], firstDate=dt.datetime.fromtimestamp(bars[0]["timestamp"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d"),
-                    lastDate=dt.datetime.fromtimestamp(bars[-1]["timestamp"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d"),
+                result["data"] = aggregate(bars, period, anchor, market=market)
+                if not result["data"]:
+                    raise ValueError("所选时段无有效K线")
+                if result.get("intraday"):
+                    result["data"] = result["data"][-MAX_CHART:]
+                    result["meta"] = dict(result["meta"], timeLabel={
+                        "us": "美东时间", "cn": "北京时间", "crypto": "UTC", "fx": "新浪报价时间"
+                    }[market], timeBasis="open", chartCount=len(result["data"]))
+
+                bounds = result["data"] if result.get("intraday") else bars
+                result["meta"] = dict(result["meta"],
+                    firstDate=dt.datetime.fromtimestamp(bounds[0]["timestamp"]/1000, dt.timezone.utc).date().isoformat(),
+                    lastDate=dt.datetime.fromtimestamp(bounds[-1]["timestamp"]/1000, dt.timezone.utc).date().isoformat(),
                     rawCount=len(bars), period=period, anchor=anchor)
                 del result["bars"]
                 return self.send_json(result, compress=True)

@@ -26,6 +26,28 @@
     }
     return output;
   }
+  // Quantify dependence on the seed, not a forecast of price error.
+  function historyNotice(count, config) {
+    if (!count) return null;
+    const short = [], warming = [];
+    for (const line of config.lines) {
+      if (!line.enabled) continue;
+      const n = line.period, type = line.type === 'default' ? config.defaultType : line.type;
+      const used = Math.max(0, count - Math.max(0,line.offset || 0));
+      const name = type + n;
+      if (used < n) short.push(name);
+      else if (n > 1 && (type === 'EMA' || type === 'RMA')) {
+        const weight = type === 'EMA' ? ((n-1)/(n+1)) ** (used-1) : (1-1/n) ** (used-n);
+        if (weight > .01) warming.push(name);
+      }
+    }
+    if (!short.length && !warming.length) return null;
+    const message = [`当前共 ${count} 根 K 线。`];
+    if (short.length) message.push(short.join('、') + ' 的可用历史不足一个周期。');
+    if (warming.length) message.push(warming.join('、') + ' 的初始值权重仍高于 1%。');
+    message.push('长均线可能与历史更长的平台有差异。');
+    return {label:short.length ? '均线历史不足' : '均线预热中', detail:message.join('')};
+  }
   function calculate(data, config) {
     const result = data.map(() => ({}));
     config.lines.forEach((line, index) => {
@@ -69,6 +91,6 @@
       bars: Number.isFinite(first.dataIndex) && Number.isFinite(second.dataIndex) ? Math.abs(Math.round(second.dataIndex) - Math.round(first.dataIndex)) : null,
       days: Number.isFinite(first.timestamp) && Number.isFinite(second.timestamp) ? Math.abs(second.timestamp - first.timestamp) / 86400000 : null };
   }
-  const api = { defaultConfig, movingAverage, sourceValue, calculate, fibonacciLevels, defaultFibonacciConfig, candleChange, candleAmplitude, measureRange };
+  const api = { historyNotice, defaultConfig, movingAverage, sourceValue, calculate, fibonacciLevels, defaultFibonacciConfig, candleChange, candleAmplitude, measureRange };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.ChartStudies = api;
 })(globalThis);

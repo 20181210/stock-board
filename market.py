@@ -298,7 +298,7 @@ def load_market(market, symbol):
 
 # Native base intervals (in minutes) each free feed can return directly. When a
 # viewed period is not natively available, the largest divisor is fetched and the
-# bars are merged by clock-aligned buckets in aggregate().
+# bars are merged within each trading day in aggregate().
 INTRADAY_NATIVE = {
     "crypto": [1, 3, 5, 15, 30, 60, 120, 240, 360, 480, 720],
     "cn": [1, 5, 15, 30, 60],
@@ -334,10 +334,10 @@ def intraday_base(market, period_min):
     return 1
 
 
-def _crypto_intraday(code, base_min, limit=1500):
+def _crypto_intraday(code, base_min, limit=3000):
     label = _BINANCE_INTRADAY_LABEL[base_min]
     bars, end = [], _time.time() * 1000
-    for _ in range(3):
+    for _ in range((limit + 999) // 1000):
         query = urllib.parse.urlencode(dict(symbol=code, interval=label, limit=1000, endTime=int(end)))
         rows = json.loads(fetch("https://data-api.binance.vision/api/v3/klines?" + query))
         if not isinstance(rows, list):
@@ -353,9 +353,14 @@ def _crypto_intraday(code, base_min, limit=1500):
 
 
 def _sina_intraday_cn(code, base_min):
-    url = ("https://quotes.sina.cn/cn/api/jsonp.php/var%20t=/CN_MarketData.getKLineData?"
-           + urllib.parse.urlencode(dict(symbol=code, scale=base_min, ma="no", datalen=1023)))
-    rows = jsonp_payload(fetch(url))
+    for depth in (1970, 1023):
+        url = ("https://quotes.sina.cn/cn/api/jsonp.php/var%20t=/CN_MarketData.getKLineData?"
+               + urllib.parse.urlencode(dict(symbol=code, scale=base_min, ma="no", datalen=depth)))
+        rows = jsonp_payload(fetch(url))
+        if rows:
+            break
+    if not rows:
+        return []
     return clean([dict(timestamp=parse_ts(r["day"]), open=r["open"], high=r["high"],
                        low=r["low"], close=r["close"], volume=r.get("volume", 0)) for r in rows])
 
@@ -371,21 +376,21 @@ def _sina_intraday_us(code, base_min):
 
 def _sina_intraday_fx(code, base_min):
     url = ("https://vip.stock.finance.sina.com.cn/forex/api/jsonp.php/var%20t=/NewForexService.getMinKLine?"
-           + urllib.parse.urlencode(dict(symbol="fx_s" + code.lower(), scale=base_min, datalen=1023)))
+           + urllib.parse.urlencode(dict(symbol="fx_s" + code.lower(), scale=base_min, datalen=3000)))
     rows = jsonp_payload(fetch(url))
     return clean([dict(timestamp=parse_ts(r["d"]), open=r["o"], high=r["h"],
                        low=r["l"], close=r["c"], volume=0) for r in rows])
 
 
-def load_intraday(market, symbol, base_min):
+def load_intraday(market, symbol, base_min, *, incremental=False):
     """Fetch native-interval intraday bars for aggregation into the viewed period."""
     if market == "crypto":
         code = symbol.upper().replace("/", "").replace("-", "")
         if not re.fullmatch(r"[A-Z0-9]{5,22}", code):
             raise ValueError("加密货币请输入交易对，例如BTCUSDT、ETHUSDT")
-        bars = _crypto_intraday(code, base_min)
+        bars = _crypto_intraday(code, base_min, 1000 if incremental else 3000)
         return bars, dict(name=code, symbol=code, source="Binance 分时", currency="USDT" if code.endswith("USDT") else "报价币",
-                          adjustment="不适用", notice=f"币安 {_BINANCE_INTRADAY_LABEL[base_min]} 基础K线，按整点对齐聚合；最新一根可能尚未收盘。")
+                          adjustment="不适用", notice=f"币安 {_BINANCE_INTRADAY_LABEL[base_min]} 基础K线，按 UTC 零点起算，时间标在开盘。")
     if market == "cn":
         if not re.fullmatch(r"(?:(?:sh|sz|bj))?\d{6}", symbol.lower()):
             raise ValueError("A股请输入6位代码，例如600519、000001")
@@ -393,7 +398,7 @@ def load_intraday(market, symbol, base_min):
         bars = _sina_intraday_cn(code, base_min)
         name = cn_stock_name(code) or code.upper()
         return bars, dict(name=name, symbol=code.upper(), source="新浪财经分时", currency="CNY", adjustment="不适用",
-                          notice=f"新浪 {base_min} 分钟基础K线（≤1023根），交易时段内按整点对齐；午休/隔夜自动留空。")
+                          notice=f"新浪 {base_min} 分钟基础K线，北京时间 09:30 起算，午休不计时，尾段单独收盘。")
     if market == "us":
         code = symbol.upper()
         if not re.fullmatch(r"\.?[A-Z][A-Z0-9.\-]{0,19}", code):
@@ -402,7 +407,7 @@ def load_intraday(market, symbol, base_min):
         raw = re.sub(r"\.(OQ|N|A)$", "", code)
         name = us_stock_name(raw) or raw
         return bars, dict(name=name, symbol=code, source="新浪财经美股分时", currency="USD", adjustment="不适用",
-                          notice=f"新浪 {base_min} 分钟基础K线（≤1023根），按美股交易时段对齐；盘前盘后不含。")
+                          notice=f"新浪 {base_min} 分钟基础K线，美东时间 09:30 起算，仅常规交易时段，尾段不足一个周期也保留。")
     if market == "fx":
         code = symbol.upper().replace("/", "").replace("-", "")
         if not re.fullmatch(r"[A-Z]{6}", code):
@@ -411,7 +416,7 @@ def load_intraday(market, symbol, base_min):
             raise ValueError("黄金暂无分时数据源，请使用日/周/月周期")
         bars = _sina_intraday_fx(code, base_min)
         return bars, dict(name=code[:3] + " / " + code[3:], symbol=code, source="新浪财经外汇分时", currency=code[3:],
-                          adjustment="不适用", notice=f"新浪 {base_min} 分钟基础K线（≤1023根），无真实成交量；不同报价商价格可能不同。")
+                          adjustment="不适用", notice=f"新浪 {base_min} 分钟基础K线，按新浪报价时钟零点起算。不同交易商的换日时间可能不同。")
     raise ValueError("不支持的市场")
 
 
@@ -426,33 +431,80 @@ def parse_period(period):
     return unit, size
 
 
-def aggregate(bars, period="3", anchor="2025-01-01"):
-    """Group bars into the requested period.
+# Sina uses exchange wall time encoded as UTC, as the rest of this chart does.
+# NYSE regular equities early closes, https://www.nyse.com/trade/hours-calendars
+_US_SHORT = {dt.date.fromisoformat(d) for d in (
+    "2026-11-27", "2026-12-24", "2027-11-26",
+    "2028-07-03", "2028-11-24")}
+_MIN = 60000
+_DAY = 1440 * _MIN
 
-    Daily bars (D) use N consecutive sessions anchored to a fixed date so adding
-    earlier history never shifts later groups. Weekly (W) and monthly (M) use
-    calendar periods. Minute (m) and hour (h) bars are merged into clock-aligned
-    buckets; gaps in the feed (lunch break, overnight, weekends) naturally leave
-    empty space because only bars sharing a bucket are merged.
-    """
+
+def _stock_slot(day, minute, market, minutes):
+    # Both stock feeds label a bar by its END. 10:30 belongs to [09:30,10:30).
+    if market == "cn":
+        if 570 < minute <= 690:
+            elapsed = minute - 570
+        elif 780 < minute <= 900:
+            elapsed = minute - 780 + 120
+        else:
+            return None
+        offset = (elapsed - 1) // minutes * minutes
+        start = 570 + offset + (90 if offset >= 120 else 0)
+    else:
+        today = dt.datetime.fromtimestamp(day / 1000, dt.timezone.utc).date()
+        if not 570 < minute <= 960:
+            return None
+        if today in _US_SHORT:
+            # Sina can put the closing print in a separate bar beyond 13:00.
+            minute = min(minute, 780)
+        offset = (minute - 571) // minutes * minutes
+        start = 570 + offset
+    return day + start * _MIN, day + minute * _MIN
+
+
+def intraday_groups(bars, minutes, market, base):
+    """Use the opening time as chart key. Never carry leftover minutes overnight."""
+    grouped = []
+    first_is_partial = False
+    for bar in bars:
+        ts = bar['timestamp']
+        if market in ('us', 'cn'):
+            day = ts // _DAY * _DAY
+            slot = _stock_slot(day, (ts-day) // _MIN, market, minutes)
+            if slot is None:
+                continue
+            start, end = slot
+        else:
+            # Binance and Sina FX 1m report opens. Larger FX bars report closes.
+            opening = ts - base * _MIN if market == 'fx' and base > 1 else ts
+            day = opening // _DAY * _DAY
+            start = day + (opening-day) // (minutes * _MIN) * minutes * _MIN
+            end = opening + base * _MIN
+        if not grouped or grouped[-1]['timestamp'] != start:
+            if not grouped:
+                first_is_partial = end - start > base * _MIN
+            grouped.append(dict(bar, timestamp=start, endTimestamp=end, count=1))
+        else:
+            out = grouped[-1]
+            out.update(high=max(out['high'], bar['high']), low=min(out['low'], bar['low']),
+                       close=bar['close'], volume=out['volume'] + bar['volume'],
+                       count=out['count']+1, endTimestamp=end)
+    # A sliding feed can start halfway through a bucket. Avoid seeding every
+    # EMA with that fragment. An unfinished live candle on the right stays.
+    return grouped[1:] if first_is_partial and len(grouped) > 1 else grouped
+
+
+def aggregate(bars, period="3", anchor="2025-01-01", *, market=None, base_min=None):
+    """Intraday session buckets, anchored trading days or calendar weeks/months."""
     unit, size = parse_period(period)
     bars = clean(bars)
     if not bars:
         return []
     minutes = period_minutes(unit, size)
     if minutes is not None:
-        bucket = minutes * 60000
-        grouped = {}
-        for bar in bars:
-            key = bar["timestamp"] // bucket
-            if key not in grouped:
-                grouped[key] = dict(bar, count=1, endTimestamp=bar["timestamp"])
-            else:
-                out = grouped[key]
-                out.update(high=max(out["high"], bar["high"]), low=min(out["low"], bar["low"]),
-                           close=bar["close"], volume=out["volume"] + bar["volume"],
-                           count=out["count"] + 1, endTimestamp=bar["timestamp"])
-        return list(grouped.values())
+        base = base_min or intraday_base(market, minutes)
+        return intraday_groups(bars, minutes, market, base)
     anchor_index = 0
     if unit == "D" and size > 1:
         anchor_ts = timestamp(anchor)

@@ -340,11 +340,22 @@ $('#ruler-surface').addEventListener('pointercancel', event => {
   if (event.pointerId === ruler.pointer || event.pointerId === touchDrawing?.pointer) selectTool('cursor');
 });
 
+function updateMaDepth() {
+  const notice = ChartStudies.historyNotice(state.data.length,maConfig);
+  const badge = $('#ma-warm'), info = $('#ma-depth');
+  badge.hidden = !notice || !state.indicators.has('PMA');
+  badge.textContent = notice?.label || '';
+  badge.title = info.textContent = notice?.detail || '';
+  info.hidden = !notice;
+}
+$('#ma-warm').addEventListener('click', () => $('#ma-settings').click());
+
 function applyMovingAverages() {
   const figures = maConfig.lines.flatMap((line, index) => line.enabled ? [{ key: `ma${index}`, title: `${line.type === 'default' ? maConfig.defaultType : line.type}${line.period}: `, type: 'line', styles: () => ({ color: line.color, size: 1.4 }) }] : []);
   const value = { name: 'PMA', shortName: `PMA ${maConfig.defaultType}`, extendData: maConfig, figures, calcParams: [JSON.stringify(maConfig)] };
   if (state.indicators.has('PMA')) chart.overrideIndicator(value, 'candle_pane');
   else { chart.createIndicator(value, true, { id: 'candle_pane' }); state.indicators.set('PMA', 'candle_pane'); }
+  updateMaDepth();
   $('[data-indicator="PMA"]').classList.add('active');
   $('[data-indicator="PMA"]').title = maConfig.lines.filter((line) => line.enabled).map((line) => `${line.type === 'default' ? maConfig.defaultType : line.type} ${line.period}`).join(' / ');
 }
@@ -395,6 +406,7 @@ function toggleIndicator(name) {
     const pane = chart.createIndicator({ name, ...(name === 'MA' ? { calcParams: [5, 10, 20] } : {}) }, main, main ? { id: 'candle_pane' } : { height: name === 'VOL' ? 95 : 110, minHeight: 65 });
     if (pane) state.indicators.set(name, pane);
   }
+  if (name === 'PMA') updateMaDepth();
   $$('[data-indicator]').forEach((button) => button.classList.toggle('active', state.indicators.has(button.dataset.indicator)));
 }
 applyMovingAverages(); toggleIndicator('VOL');
@@ -809,6 +821,8 @@ function refreshBars(next) {
 }
 function display(result, saved, preserve) {
   state.data = result.data; state.meta = result.meta;
+  $('#bar-clock').textContent = state.meta.timeLabel || 'UTC';
+  updateMaDepth();
   $('#plan-open').disabled = false;
   updateWatchlistName(); renderWatchlist();
   rememberOpenSymbol();
@@ -971,6 +985,7 @@ async function load(refresh = false) {
   let loadingTimer;
   if (!sameView() && key) {
     state.data = []; state.meta = null; chart.clearData();
+    updateMaDepth(); $('#bar-clock').textContent = '';
     const item = state.watchlist.find(i => symbolKey(i) === symbolKey(state));
     $('#instrument-code').textContent = state.symbol;
     $('#instrument-name').textContent = item?.name || state.symbol;
@@ -1030,7 +1045,8 @@ async function load(refresh = false) {
     $('#error-text').textContent = error.message; $('#error').hidden = false;
     $('#status-text').textContent = '行情加载失败'; $('#status-dot').className = 'status-dot warn';
     $('#last-price').textContent = '—'; $('#last-change').textContent = '数据未加载'; $('#data-time').textContent = '';
-    state.data = []; state.meta = null; chart.clearData(); showCandleChange(null,null);
+    state.data = []; state.meta = null; chart.clearData();
+    updateMaDepth(); $('#bar-clock').textContent = ''; showCandleChange(null,null);
   } finally {
     clearTimeout(loadingTimer);
     if (requestId === state.requestId) { $('#loading').hidden = true; $('#refresh').disabled = false; }
@@ -1163,6 +1179,9 @@ $('#period-options').addEventListener('click', (event) => {
   const remove = event.target.closest('[data-remove-period]');
   if (remove) { customPeriods = customPeriods.filter((value) => value !== remove.dataset.removePeriod); store.set('custom-periods', customPeriods); renderPeriods(); $('#add-period').focus(); return; }
   const button = event.target.closest('[data-period]'); if (!button) return;
+  if (state.market === 'csv' && isIntradayPeriod(button.dataset.period)) {
+    closePeriodMenu(true); return toast('日线 CSV 无法合成分钟线或小时线');
+  }
   const changed = state.period !== button.dataset.period;
   state.period = button.dataset.period; closePeriodMenu(true); syncControls(); if (changed) load();
 });
@@ -1170,13 +1189,16 @@ $('#add-period').addEventListener('click', () => { closePeriodMenu(); $('#custom
 $('#custom-unit').addEventListener('change', () => {
   const unit = $('#custom-unit').value;
   $('#custom-count').max = { m: 240, h: 12, D: 250, W: 52, M: 120 }[unit];
-  $('#custom-period-hint').textContent = { m: '1–240分钟；按整点对齐聚合，午休/隔夜自动留空。', h: '1–12小时；从分钟基础K线合成。', D: '1–250个交易日；跳过休市日。', W: '1–52个自然周；每周从周一开始。', M: '1–120个自然月；3月为季度，12月为年线。' }[unit];
+  $('#custom-period-hint').textContent = { m: '1–240 分钟，股票从开盘起算，跳过午休。', h: '1–12 小时，股票按交易时间累加，收盘后不跨日。', D: '1–250个交易日；跳过休市日。', W: '1–52个自然周；每周从周一开始。', M: '1–120个自然月；3月为季度，12月为年线。' }[unit];
 });
 $('#period-form').addEventListener('submit', (event) => {
   event.preventDefault();
   try {
     const unit = $('#custom-unit').value, count = Number($('#custom-count').value);
     const { key } = parsePeriod(`${count}${unit === 'D' ? '' : unit}`);
+    if (state.market === 'csv' && isIntradayPeriod(key)) {
+      $('#custom-period-dialog').close(); return toast('日线 CSV 无法合成分钟线或小时线');
+    }
     if (!isStandardPeriod(key) && !customPeriods.includes(key)) customPeriods.push(key);
     store.set('custom-periods', customPeriods); state.period = key;
     $('#custom-period-dialog').close(); syncControls(); load(); $('#period-toggle').focus();
@@ -1221,7 +1243,8 @@ $('#screenshot').addEventListener('click', () => {
 });
 $('#export-csv').addEventListener('click', () => {
   if (!state.data.length) return toast('请先加载行情');
-  const text = 'date,open,high,low,close,volume,end_date,session_count\n' + state.data.map((bar) => [dateText(bar.timestamp), bar.open, bar.high, bar.low, bar.close, bar.volume, dateText(bar.endTimestamp), bar.count].join(',')).join('\n');
+  const stamp = ts => state.meta?.timeBasis === 'open' ? new Date(ts).toISOString().slice(0,16).replace('T',' ') : dateText(ts);
+  const text = 'date,open,high,low,close,volume,end_date,session_count\n' + state.data.map((bar) => [stamp(bar.timestamp), bar.open, bar.high, bar.low, bar.close, bar.volume, stamp(bar.endTimestamp), bar.count].join(',')).join('\n');
   const url = URL.createObjectURL(new Blob(['\ufeff' + text], { type: 'text/csv;charset=utf-8' })); download(url, `${state.symbol}-${label()}.csv`); setTimeout(() => URL.revokeObjectURL(url), 3000);
 });
 
@@ -1234,6 +1257,7 @@ $('#csv-file').addEventListener('change', async () => {
     const bars = parseCsv(await file.text());
     state.csv = { name: file.name.replace(/\.csv$/i, ''), bars };
     state.market = 'csv'; state.symbol = state.csv.name;
+    if (isIntradayPeriod(state.period)) { state.period = '1'; toast('已按 CSV 日线数据切换至日线'); }
     if (state.anchor < dateText(bars[0].timestamp) || state.anchor > dateText(bars.at(-1).timestamp)) state.anchor = dateText(bars[0].timestamp);
     syncControls(); load();
   } catch (error) { toast(error.message); $('#market').value = state.market; }

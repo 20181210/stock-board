@@ -34,11 +34,32 @@
     const {unit, size} = MarketData.parsePeriod(period);
     const edge = index < 0 ? 0 : data.length - 1;
     const delta = index - edge, time = data[edge].timestamp;
+    if (unit === 'm' || unit === 'h') return time + delta * size * (unit === 'h' ? 3600000 : 60000);
     if (unit !== 'D') return calendarStart(calendarBucket(time, unit, size) + delta, unit, size);
     return Math.round((time + delta * sessionSpacing(data, size)) / day) * day;
   }
   function indexAt(time, data, period) {
     const {unit, size} = MarketData.parsePeriod(period);
+    if (unit === 'm' || unit === 'h') {
+      // Intraday labels now identify actual opens. Project onto the most
+      // recent opening, even when there are lunch or overnight gaps.
+      const step = size * (unit === 'h' ? 3600000 : 60000);
+      const last = data.length - 1;
+      if (time % day === 0 && Math.floor(data[0].timestamp / day) === time/day) return 0;
+      if (time < data[0].timestamp) return Math.floor((time - data[0].timestamp) / step);
+      if (time >= data[last].timestamp) {
+        if (time < data[last].endTimestamp) return last;
+        return last + Math.floor((time - data[last].timestamp) / step);
+      }
+      let lo=0, hi=last;
+      while (lo<hi) {
+        const mid=Math.ceil((lo+hi)/2);
+        if (data[mid].timestamp <= time) lo=mid; else hi=mid-1;
+      }
+      // A date-only anchor from a daily chart belongs to that day's first bar.
+      if (time % day === 0 && data[lo].timestamp < time && Math.floor(data[lo+1].timestamp/day) === time/day) return lo+1;
+      return lo;
+    }
     const calendar = unit !== 'D';
     const key = calendar ? t => calendarBucket(t, unit, size) : t => Math.floor(t / day);
     const target = key(time), last = data.length - 1;

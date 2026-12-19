@@ -37,9 +37,7 @@ function periodLabel(period) { const { unit, size } = parsePeriod(period); retur
 function aggregateCsv(bars, period, anchor) {
   const { unit, size } = parsePeriod(period), anchorTime = Date.parse(`${anchor}T00:00:00Z`);
   if (!bars.length) return [];
-  // CSV import only carries daily bars; minute/hour periods cannot be synthesized,
-  // so show the raw daily bars unchanged instead of mislabeling N-day groups.
-  if (unit === 'm' || unit === 'h') return bars.map((bar) => ({ ...bar, count: 1, endTimestamp: bar.timestamp }));
+  if (unit === 'm' || unit === 'h') throw new Error('日线 CSV 无法合成分钟线或小时线');
   if (unit === 'D' && size > 1 && (!Number.isFinite(anchorTime) || anchorTime < bars[0].timestamp || anchorTime > bars.at(-1).timestamp)) throw new Error('对齐日期不在CSV数据范围内，请在周期设置里调整');
   const anchorIndex = bars.findIndex((bar) => bar.timestamp >= anchorTime), groups = new Map();
   bars.forEach((bar, index) => {
