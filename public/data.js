@@ -51,7 +51,61 @@ function aggregateCsv(bars, period, anchor) {
   return [...groups.values()];
 }
 
-const api = { parseCsv, aggregateCsv, parsePeriod, periodLabel };
+// Timestamp convention matches market.py: exchange wall time stored as UTC.
+// A quote is an observation, not an additional historical bar or volume delta.
+function liveCandle(last, quote, market, period) {
+  if (!last || !quote || market === 'csv' || !Number.isFinite(quote.price) ||
+      quote.price <= 0 || !Number.isSafeInteger(quote.tick)) return null;
+  const {unit, size} = parsePeriod(period);
+  const minute = 60000, day = 86400000;
+  const date = Math.floor(quote.tick / day) * day;
+  const clock = Math.floor((quote.tick - date) / minute);
+  const price = quote.price;
+  const stock = market === 'cn' || market === 'us';
+  if (stock && (clock < 570 || [0,6].includes(new Date(date).getUTCDay()))) return null;
+  if (unit === 'm' || unit === 'h') {
+    const width = size * (unit === 'h' ? 60 : 1);
+    let offset = clock, endMinute = clock + 1;
+    if (stock) {
+      const cn = market === 'cn';
+      const close = cn ? 900 : (quote.sessionEnd || 960);
+      if (clock > close || (cn && clock > 690 && clock < 780)) return null;
+      // Lunch and closing prints belong to the last tradable minute.
+      if (clock === close || (cn && clock === 690)) { offset--; endMinute--; }
+      offset -= 570 + (cn && clock >= 780 ? 90 : 0);
+    }
+    let start = Math.floor(offset / width) * width;
+    if (stock) start += 570 + (market === 'cn' && start >= 120 ? 90 : 0);
+    const timestamp = date + start * minute;
+    if (timestamp < last.timestamp) return null;
+    const end = date + endMinute * minute;
+    if (timestamp > last.timestamp) {
+      return {timestamp, endTimestamp:end, open:price, high:price, low:price, close:price,
+              count:1, volume:0};
+    }
+    // Full intraday volume comes only from the native interval feed.
+    return {...last, high:Math.max(last.high,price), low:Math.min(last.low,price), close:price};
+  }
+  const previousDay = last.endTimestamp ?? last.timestamp;
+  if (date < previousDay) return null;
+  const fresh = date > previousDay;
+  const bucket = t => {
+    if (unit === 'W') return Math.floor((t - Date.UTC(1970,0,5)) / (7 * day * size));
+    const d = new Date(t);
+    return Math.floor(((d.getUTCFullYear()-1970)*12 + d.getUTCMonth()) / size);
+  };
+  const next = fresh && (unit === 'D' ? (last.count || 1) >= size : bucket(date) !== bucket(previousDay));
+  const dayVolume = quote.dayVolume ?? (fresh ? 0 : last.dayVolume);
+  const high = Math.max(quote.high ?? price, price), low = Math.min(quote.low ?? price, price);
+  if (next) return {timestamp:date,endTimestamp:date,open:quote.open ?? price,high,low,
+                    close:price,volume:dayVolume ?? 0,dayVolume,count:1};
+  const before = fresh ? last.volume : Math.max(0, last.volume - (last.dayVolume ?? last.volume));
+  return {...last, endTimestamp:date, count:(last.count || 1) + Number(fresh),
+          high:Math.max(last.high,high), low:Math.min(last.low,low), close:price,
+          dayVolume, volume:dayVolume == null ? last.volume : before + dayVolume};
+}
+
+const api = { liveCandle, parseCsv, aggregateCsv, parsePeriod, periodLabel };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else root.MarketData = api;
 })(globalThis);

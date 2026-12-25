@@ -334,6 +334,9 @@ class Handler(BaseHTTPRequestHandler):
                         "us": "美东时间", "cn": "北京时间", "crypto": "UTC", "fx": "新浪报价时间"
                     }[market], timeBasis="open", chartCount=len(result["data"]))
 
+                if not result.get("intraday"):
+                    # Used to replace the current day's volume in a composite candle.
+                    result["data"][-1]["dayVolume"] = bars[-1]["volume"]
                 bounds = result["data"] if result.get("intraday") else bars
                 result["meta"] = dict(result["meta"],
                     firstDate=dt.datetime.fromtimestamp(bounds[0]["timestamp"]/1000, dt.timezone.utc).date().isoformat(),

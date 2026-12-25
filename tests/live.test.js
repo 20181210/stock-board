@@ -1,0 +1,50 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {liveCandle} = require('../public/data.js');
+const ts = s => Date.parse('2026-12-'+s+'Z');
+const bar = time => ({timestamp:ts(time),endTimestamp:ts(time),open:10,close:11,low:9,high:12,volume:400,count:1});
+const tick = (time, price=13) => ({price,tick:ts(time)});
+test('CN minute rolls at the open and excludes lunch and after close',()=>{
+ const last=bar('25T09:30');
+ const run = (minute,period='1m') => liveCandle(last,tick('25T'+minute),'cn',period);
+ assert.equal(run('09:29'),null);
+ assert.equal(run('09:30').high,13);
+ assert.equal(run('09:31').timestamp,ts('25T09:31'));
+ assert.equal(run('11:30').timestamp,ts('25T11:29'));
+ assert.equal(run('12:20'),null);
+ assert.equal(run('13:00','1h').timestamp,ts('25T13:00'));
+ assert.equal(run('13:15','90m').timestamp,ts('25T11:00'));
+ assert.equal(run('15:00','5m').timestamp,ts('25T14:55'));
+ assert.equal(run('15:01'),null);
+ assert.equal(last.close,11);
+});
+test('NYSE regular and early closes, intraday volume never uses whole-day total',()=>{
+ const last=bar('24T09:30');
+ const run=(time,end)=>liveCandle(last,{...tick('24T'+time),sessionEnd:end,dayVolume:9999},'us','1h');
+ assert.equal(run('09:31').volume,400);
+ assert.equal(run('10:30').volume,0);
+ assert.equal(run('13:00',780).timestamp,ts('24T12:30'));
+ assert.equal(run('13:11',780),null);
+ assert.equal(run('16:00').timestamp,ts('24T15:30'));
+ assert.equal(run('16:30'),null);
+});
+test('N-day close, incremental day totals, repeated quotes, correct next open',()=>{
+ const last={...bar('22T00:00'),count:2,endTimestamp:ts('23T00:00'),dayVolume:200};
+ const q={...tick('24T10:00'),dayVolume:100,open:10,high:15,low:8};
+ const b=liveCandle(last,q,'cn','3');
+ assert.equal(b.volume,500); assert.equal(b.count,3); assert.equal(b.high,15);
+ assert.deepEqual(liveCandle(b,q,'cn','3'),b);
+ const n=liveCandle(b,{...tick('25T09:45'),open:11,low:10,high:14,dayVolume:60},'cn','3');
+ assert.deepEqual([n.timestamp,n.open,n.volume,n.count],[ts('25T00:00'),11,60,1]);
+ assert.equal(liveCandle(n,q,'cn','3'),null);
+});
+test('W/M over weekends, stale ticks, FX and UTC',()=>{
+ const last=bar('25T00:00');
+ assert.equal(liveCandle(last,tick('28T10:05'),'cn','W').timestamp,ts('28T00:00'));
+ assert.equal(liveCandle(last,tick('28T10:05'),'cn','M').timestamp,ts('25T00:00'));
+ assert.equal(liveCandle(last,tick('24T09:30'),'fx','1'),null);
+ assert.equal(liveCandle(last,tick('25T09:30'),'csv','1'),null);
+ assert.equal(liveCandle(last,tick('25T09:10'),'fx','4h').timestamp,ts('25T08:00'));
+ assert.equal(liveCandle(last,tick('26T00:01'),'crypto','5m').timestamp,ts('26T00:00'));
+ assert.equal(liveCandle(last,tick('25T00:00',NaN),'us','1'),null);
+});

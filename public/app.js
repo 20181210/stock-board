@@ -120,11 +120,39 @@ function applyPriceColors() {
   document.documentElement.style.setProperty('--up',palette === 'red-up' ? '#d95769' : '#13957e');
   document.documentElement.style.setProperty('--down',palette === 'red-up' ? '#13957e' : '#d95769');
 }
-const chart = klinecharts.init('chart', { locale: 'zh-CN', timezone: 'UTC', styles: {
+// Crypto candles use UTC open times. Convert only displayed values, never chart keys.
+function beijingTime(timestamp, seconds = false) {
+  if (!Number.isFinite(timestamp)) return '—';
+  return new Date(timestamp + 8 * 3600000).toISOString().slice(0, seconds ? 19 : 16).replace('T', ' ');
+}
+function quoteTime(market, q) {
+  const original = q.source + ' · ' + q.asOf;
+  return market === 'crypto' && Number.isFinite(q.tick)
+    ? original + ' · 北京时间 ' + beijingTime(q.tick, true) : original;
+}
+function chartTime(formatter, timestamp, pattern, type) {
+  const original = klinecharts.utils.formatDate(formatter, timestamp, pattern);
+  if (state.market !== 'crypto' || type !== klinecharts.FormatDateType.Crosshair ||
+      !Number.isFinite(timestamp)) return original;
+  const local = beijingTime(timestamp);
+  // The tooltip above keeps both full dates. Leave room for the price axis on phones.
+  const width = chart.getDom('candle_pane','main')?.clientWidth ?? window.innerWidth;
+  if (width < 230) {
+    const day = original.slice(0,10) === local.slice(0,10) ? '' : '次日 ';
+    return original.slice(-5) + ' UTC · 北京 ' + day + local.slice(-5);
+  }
+  if (width < 290) return original.slice(5) + ' UTC · 北京 ' + local.slice(5);
+  const offset = original.slice(0,4) === local.slice(0,4) ? 5 : 0;
+  return original + ' UTC · 北京 ' + local.slice(offset);
+}
+const chart = klinecharts.init('chart', { locale: 'zh-CN', timezone: 'UTC', customApi: {formatDate: chartTime}, styles: {
   grid: { horizontal: { color: '#edf0f4', style: 'dashed', dashedValue: [2, 4] }, vertical: { color: '#f0f2f5', style: 'dashed', dashedValue: [2, 4] } },
   candle: {
     tooltip: { text: { color: '#526176', size: 11 }, custom: ({ current, prev }) => [
-      { title: '时间', value: '{time}' }, { title: '开', value: '{open}' }, { title: '高', value: '{high}' },
+      ...(state.market === 'crypto'
+        ? [{title:'UTC ', value:'{time}'}, {title:'北京时间 ', value:beijingTime(current?.timestamp)}]
+        : [{title:'时间', value:'{time}'}]),
+      { title: '开', value: '{open}' }, { title: '高', value: '{high}' },
       { title: '低', value: '{low}' }, { title: '收', value: '{close}' },
       { title: '涨跌幅', value: { text: percentText(ChartStudies.candleChange(current, prev)), color: changeColor(ChartStudies.candleChange(current, prev)) } },
       { title: '振幅', value: amplitudeText(current, prev) },
@@ -183,13 +211,22 @@ function rememberOpenSymbol() {
   while (openSymbols.length > 8) openSymbols.shift();
   store.set('open-symbols', openSymbols); renderSymbolTabs();
 }
-function updateOpenSymbolQuote(last, previous, decimals) {
+function updateOpenSymbolQuote(last, previous, decimals, live = false) {
   const item = openSymbols.find((row) => symbolKey(row) === symbolKey(state));
   if (!item || !last) return;
   const change = previous ? last.close - previous.close : null;
   item.lastPrice = format(last.close, decimals);
   item.lastChange = change;
   item.lastPct = ChartStudies.candleChange(last, previous);
+  // Quotes are transient. Avoid writing board preferences or replacing tabs per tick.
+  if (live) {
+    const node = $('#symbol-tabs .symbol-tab.active .tab-quote');
+    if (node) {
+      node.className = 'tab-quote ' + direction(change);
+      node.innerHTML = `${item.lastPrice} <b>${percentText(item.lastPct)}</b>`;
+    }
+    return;
+  }
   store.set('open-symbols', openSymbols); renderSymbolTabs();
 
 }
@@ -208,7 +245,9 @@ $('#symbol-tabs').addEventListener('click', (event) => {
   if (tab) { const item = openSymbols.find((row) => symbolKey(row) === tab.dataset.symbolTab); if (item) { state.market = item.market; state.symbol = item.symbol; syncControls(); load(); } return; }
   if (event.target.closest('#add-symbol-tab')) { $('#symbol').focus(); $('#symbol').select(); toast('输入代码后按 Enter，品种会加入顶部标签栏'); }
 });
+let hoverTime = null;
 chart.subscribeAction('onCrosshairChange', ({ kLineData, dataIndex }) => {
+  hoverTime = kLineData?.timestamp ?? null;
   showCandleChange(kLineData, state.data[dataIndex - 1]);
 });
 
@@ -631,65 +670,114 @@ document.addEventListener('keydown', (event) => {
 
 const watchQuotes = new Map();
 const unavailableQuotes = new Set();
-let watchTimer, watchBusy = false, watchAgain = false;
+const quoteJobs = new Map();
+const quoteInterval = 1000;
+let polledSymbol;
 
-async function refreshWatchQuotes() {
-  clearTimeout(watchTimer);
-  if (document.hidden) return;
-  if (watchBusy) { watchAgain = true; return; }
-  watchBusy = true;
-  const groups = new Map();
-  for (const item of state.watchlist) {
-    if (!['cn','us','fx','crypto'].includes(item.market)) continue;
-    if (!groups.has(item.market)) groups.set(item.market, new Set());
-    groups.get(item.market).add(BoardDrawings.symbolCode(item.market, item.symbol));
-  }
-  const batches = [];
-  for (const [market, symbols] of groups) {
-    const codes = [...symbols], size = market === 'crypto' ? 1 : 40;
-    for (let i = 0; i < codes.length; i += size) batches.push([market, codes.slice(i,i+size)]);
-  }
-  async function worker() {
-    while (batches.length && !document.hidden) {
-      const [market, codes] = batches.shift();
-      const query = new URLSearchParams({market});
-      codes.forEach(code => query.append('symbol', code));
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 16000);
-      let rows = {};
-      try {
-        const res = await fetch('/api/watch-quotes?' + query, {signal:controller.signal, cache:'no-store'});
-        if (res.ok) rows = (await res.json()).quotes || {};
-      } catch { /* Keep the previous snapshot when the feed is unavailable. */ }
-      finally { clearTimeout(timeout); }
-      for (const code of codes) {
-        const key = market + ':' + code, q = rows[code];
-        if (q && Number.isFinite(q.price) && Number.isFinite(q.pct)) {
-          watchQuotes.set(key,q); unavailableQuotes.delete(key);
-        } else unavailableQuotes.add(key);
-      }
-      renderWatchlist();
+async function runQuotes(job) {
+  const {market, codes, query} = job;
+  job.running = true;
+  const started = performance.now();
+  const controller = job.controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  let rows = {};
+  try {
+    const res = await fetch('/api/watch-quotes?' + query, {signal:controller.signal,cache:'no-store'});
+    if (res.ok) rows = (await res.json()).quotes || {};
+  } catch { /* Keep the last snapshot on an upstream failure. */ }
+  finally { clearTimeout(timeout); job.running = false; }
+  if (quoteJobs.get(query) !== job || document.hidden) return;
+  try {
+    const active = symbolKey(state);
+    let success = false;
+    for (const code of codes) {
+      const key = market + ':' + code, q = rows[code], old = watchQuotes.get(key);
+      const valid = q && Number.isFinite(q.price) && q.price > 0 && Number.isFinite(q.pct) &&
+                    Number.isSafeInteger(q.tick) && (!old || q.tick >= old.tick);
+      if (valid) {
+        watchQuotes.set(key,q);
+        unavailableQuotes.delete(key);
+        success = true;
+      } else unavailableQuotes.add(key);
+      if (key === active) updateActiveQuote();
+    }
+    job.failures = success ? 0 : Math.min(5, job.failures + 1);
+    // Preserve focus, scroll and pointer targets while prices change.
+    for (const button of $$('#watchlist [data-watch]')) {
+      const item = state.watchlist[Number(button.dataset.watch)];
+      if (!item || item.market !== market) continue;
+      const node = button.querySelector('.watch-quote');
+      const {html, color, detail} = quoteContents(item);
+      if (node.title !== detail) node.title = detail;
+      if (node.className !== color) node.className = color;
+      if (node.innerHTML !== html) node.innerHTML = html;
+    }
+  } finally {
+    // Independent batches: a slow feed cannot stall another market. No catch-up bursts.
+    const delay = quoteInterval * 2 ** job.failures - (performance.now() - started);
+    if (quoteJobs.get(query) === job && !document.hidden) {
+      job.timer = setTimeout(() => runQuotes(job), Math.max(50, delay));
     }
   }
-  try { await Promise.all(Array.from({length:Math.min(3,batches.length)},worker)); }
-  finally {
-    watchBusy = false;
-    if (!document.hidden) watchTimer = setTimeout(refreshWatchQuotes, watchAgain ? 0 : 60000);
-    watchAgain = false;
+}
+
+function refreshWatchQuotes(immediate = false) {
+  const groups = new Map(), wanted = new Map();
+  polledSymbol = symbolKey(state);
+  if (!document.hidden && navigator.onLine !== false) {
+    for (const item of [state,...state.watchlist]) {
+      if (!['cn','us','fx','crypto'].includes(item.market)) continue;
+      if (!groups.has(item.market)) groups.set(item.market, new Set());
+      groups.get(item.market).add(BoardDrawings.symbolCode(item.market, item.symbol));
+    }
+    for (const [market, symbols] of groups) {
+      const all = [...symbols].sort(), size = market === 'crypto' ? 1 : 40;
+      for (let i = 0; i < all.length; i += size) {
+        const codes = all.slice(i, i+size);
+        const query = new URLSearchParams({market});
+        for (const code of codes) query.append('symbol',code);
+        wanted.set(query.toString(),{market,codes,query:query.toString(),failures:0});
+      }
+    }
+  }
+  for (const [key,job] of quoteJobs) {
+    if (wanted.has(key)) continue;
+    quoteJobs.delete(key);
+    clearTimeout(job.timer);
+    job.controller.abort();
+  }
+  for (const [key,job] of wanted) {
+    const existing = quoteJobs.get(key);
+    if (existing) {
+      if (immediate === true && !existing.running) {
+        clearTimeout(existing.timer);
+        runQuotes(existing);
+      }
+      continue;
+    }
+    quoteJobs.set(key,job);
+    runQuotes(job);
   }
 }
+for (const type of ['offline','online','pageshow']) window.addEventListener(type,refreshWatchQuotes);
 document.addEventListener('visibilitychange', refreshWatchQuotes);
-window.addEventListener('online', refreshWatchQuotes);
 
+function priceDigits(item,price) {
+  return item.market === 'fx' ? (item.symbol === 'XAUUSD' ? 2 : item.symbol.includes('JPY') ? 3 : 5) : price < 1 ? 6 : 2;
+}
+function quoteContents(item) {
+  const key = symbolKey(item), q = watchQuotes.get(key), failed = unavailableQuotes.has(key);
+  const digits = priceDigits(item,q?.price);
+  const detail = q ? quoteTime(item.market, q) + (failed ? ' · 本轮未更新' : '') : failed ? '报价暂不可用，将自动重试' : '正在获取报价';
+  const quoteHtml = q ? `<b>${percentText(q.pct)}</b><small>${format(q.price,digits)}${failed ? ' · 旧' : ''}</small>` : `<b>—</b><small>${failed ? '暂无报价' : '获取中'}</small>`;
+  return {html:quoteHtml, color:'watch-quote ' + (q ? direction(q.pct) : ''), detail};
+}
 function renderWatchlist() {
   const visible = state.watchlist.filter((item) => state.filter === 'all' || item.market === state.filter);
   $('#watchlist').innerHTML = visible.map((item) => {
     const index = state.watchlist.indexOf(item);
-    const key = symbolKey(item), q = watchQuotes.get(key), failed = unavailableQuotes.has(key);
-    const digits = item.market === 'fx' ? (item.symbol === 'XAUUSD' ? 2 : item.symbol.includes('JPY') ? 3 : 5) : q?.price < 1 ? 6 : 2;
-    const detail = q ? q.source + ' · ' + q.asOf + (failed ? ' · 本轮未更新' : '') : failed ? '报价暂不可用，将自动重试' : '正在获取报价';
-    const quoteHtml = q ? `<b>${percentText(q.pct)}</b><small>${format(q.price,digits)}${failed ? ' · 旧' : ''}</small>` : `<b>—</b><small>${failed ? '暂无报价' : '获取中'}</small>`;
-    return `<div class="watch-row ${symbolKey(item) === symbolKey(state) ? 'selected' : ''}"><button class="watch-item" data-watch="${index}" title="查看${escapeHtml(item.name)}"><span class="watch-icon ${item.market}">${escapeHtml(item.market === 'crypto' ? (item.symbol.startsWith('BTC') ? '₿' : 'Ξ') : item.market === 'fx' ? '⇄' : item.symbol.slice(0, 1))}</span><span class="watch-name"><strong>${escapeHtml(item.symbol)}</strong><small>${escapeHtml(item.name)} · ${marketNames[item.market]}</small></span><span class="watch-quote ${q ? direction(q.pct) : ''}" title="${escapeHtml(detail)}">${quoteHtml}</span><span class="watch-arrow">›</span></button><button class="remove-watch" data-remove="${index}" title="移出自选" aria-label="移除${escapeHtml(item.symbol)}">×</button></div>`;
+    const {html, color, detail} = quoteContents(item);
+    return `<div class="watch-row ${symbolKey(item) === symbolKey(state) ? 'selected' : ''}"><button class="watch-item" data-watch="${index}" title="查看${escapeHtml(item.name)}"><span class="watch-icon ${item.market}">${escapeHtml(item.market === 'crypto' ? (item.symbol.startsWith('BTC') ? '₿' : 'Ξ') : item.market === 'fx' ? '⇄' : item.symbol.slice(0, 1))}</span><span class="watch-name"><strong>${escapeHtml(item.symbol)}</strong><small>${escapeHtml(item.name)} · ${marketNames[item.market]}</small></span><span class="${color}" title="${escapeHtml(detail)}">${html}</span><span class="watch-arrow">›</span></button><button class="remove-watch" data-remove="${index}" title="移出自选" aria-label="移除${escapeHtml(item.symbol)}">×</button></div>`;
   }).join('') || '<p class="empty-list">还没有自选，点击右上角＋添加当前品种。</p>';
 }
 function updateWatchlistName() {
@@ -727,7 +815,7 @@ async function hydrateWatchlistNames() {
 }
 $('#watchlist').addEventListener('click', (event) => {
   const remove = event.target.closest('[data-remove]');
-  if (remove) { state.watchlist.splice(Number(remove.dataset.remove), 1); store.set('watchlist', state.watchlist); renderWatchlist(); return; }
+  if (remove) { state.watchlist.splice(Number(remove.dataset.remove), 1); store.set('watchlist', state.watchlist); renderWatchlist(); refreshWatchQuotes(); return; }
   const button = event.target.closest('[data-watch]');
   if (button) { const item = state.watchlist[Number(button.dataset.watch)]; state.market = item.market; state.symbol = item.symbol; syncControls(); load(); }
 });
@@ -819,8 +907,46 @@ function refreshBars(next) {
     chart.overrideOverlay({id:row.id,points:projected.points});
   }
 }
+function showLastPrice(last, prev, decimals, live = false) {
+  $('#last-price').textContent = format(last.close, decimals);
+  const change = prev ? last.close - prev.close : null;
+  $('#last-change').textContent = prev ? `${change > 0 ? '+' : ''}${format(change, decimals)} (${percentText(ChartStudies.candleChange(last, prev))}) · 较上根${label()}K线` : '— · 暂无上根K线';
+  $('#last-change').className = direction(change);
+  updateOpenSymbolQuote(last, prev, decimals, live);
+}
+function updateActiveQuote() {
+  if (document.hidden || state.market === 'csv' || !state.data.length ||
+      displayedKey !== chartQuery(state)) return;
+  const key = symbolKey(state), q = watchQuotes.get(key);
+  const stale = unavailableQuotes.has(key);
+  const title = q ? quoteTime(state.market, q) : '';
+  $('#last-price').title = title + (stale ? ' · 报价暂未更新，正在重试' : ' · 前台每秒查询，时间以行情源为准');
+  $('#last-price').classList.toggle('quote-stale', stale);
+  if (!q || stale) return;
+  const last = state.data.at(-1);
+  const bar = MarketData.liveCandle(last,q,state.market,state.period);
+  if (!bar || sameBar(last,bar)) return;
+  const append = bar.timestamp > last.timestamp;
+  if (append) state.data.push(bar);
+  else state.data[state.data.length - 1] = bar;
+  if (append || bar.volume !== last.volume) volumeBars = null;
+  chart.updateData(bar);
+  const prev = state.data.at(-2);
+  if (hoverTime == null || hoverTime === bar.timestamp) showCandleChange(bar,prev);
+  const decimals = priceDigits(state,bar.close);
+  showLastPrice(bar, prev, decimals, true);
+  const endDate = dateText(bar.endTimestamp || bar.timestamp);
+  if (state.meta.lastDate !== endDate) {
+    state.meta.lastDate = endDate;
+    $('#data-time').textContent = `${state.meta.firstDate} — ${endDate}`;
+  }
+  if (append) {
+    updateMaDepth();
+    $('#bar-info').textContent = `${state.data.length}根 · 滚轮缩放 · 拖动平移`;
+  }
+}
 function display(result, saved, preserve) {
-  state.data = result.data; state.meta = result.meta;
+  state.data = result.data.slice(); state.meta = {...result.meta};
   $('#bar-clock').textContent = state.meta.timeLabel || 'UTC';
   updateMaDepth();
   $('#plan-open').disabled = false;
@@ -829,7 +955,7 @@ function display(result, saved, preserve) {
   const last = state.data.at(-1), prev = state.data.at(-2);
   showCandleChange(last, prev);
   if (!preserve) $('#measurement-readout').hidden = true;
-  const decimals = state.market === 'fx' ? (state.symbol === 'XAUUSD' ? 2 : state.symbol.includes('JPY') ? 3 : 5) : last.close < 1 ? 6 : 2;
+  const decimals = priceDigits(state,last.close);
   chart.setPriceVolumePrecision(decimals, state.market === 'crypto' ? 4 : 0);
   if (preserve) refreshBars(state.data);
   else {
@@ -839,11 +965,7 @@ function display(result, saved, preserve) {
   }
   if (saved) restoreDrawings(saved);
   $('#instrument-name').textContent = state.meta.name; $('#instrument-code').textContent = state.meta.symbol;
-  $('#last-price').textContent = format(last.close, decimals);
-  const change = prev ? last.close - prev.close : null;
-  $('#last-change').textContent = prev ? `${change > 0 ? '+' : ''}${format(change, decimals)} (${percentText(ChartStudies.candleChange(last, prev))}) · 较上根${label()}K线` : '— · 暂无上根K线';
-  $('#last-change').className = direction(change);
-  updateOpenSymbolQuote(last, prev, decimals);
+  showLastPrice(last, prev, decimals);
   const warning = result.warning || (Number(state.period) > 1 && last.count < Number(state.period) ? `最新一根含${last.count}个交易日，未满${state.period}日` : `最新${label()}K线可能尚未收盘`);
   $('#status-dot').className = `status-dot ${result.stale ? 'warn' : 'ok'}`;
   $('#status-text').textContent = `${state.meta.source}${result.stale ? ' · 离线缓存' : result.cached ? ' · 本地缓存' : ''} · ${warning}`;
@@ -964,6 +1086,7 @@ function refreshNight(force = false) {
 document.addEventListener('visibilitychange',()=>refreshNight(true));
 const isIntradayPeriod = (period) => { try { const u = parsePeriod(period).unit; return u === 'm' || u === 'h'; } catch { return false; } };
 async function load(refresh = false) {
+  if (polledSymbol !== symbolKey(state)) refreshWatchQuotes();
   refreshNight(refresh);
   clearTimeout(intradayTimer);
   const requestId = ++state.requestId;
@@ -980,6 +1103,9 @@ async function load(refresh = false) {
     planTicket.reset();
     clearDrawings();
     displayedKey = null;
+    hoverTime = null;
+    $('#last-price').title = '';
+    $('#last-price').classList.remove('quote-stale');
   }
   $('#loading').hidden = true; $('#error').hidden = true; $('#refresh').disabled = true;
   let loadingTimer;
@@ -1011,6 +1137,7 @@ async function load(refresh = false) {
     if (requestId !== state.requestId) return;
     display(result,saved,preserve);
     displayedKey = viewKey;
+    updateActiveQuote();
     displayedCsv = state.market === 'csv' ? state.csv : null;
     clearTimeout(loadingTimer);
     $('#loading').hidden = true;
@@ -1219,7 +1346,7 @@ $('#settings-form').addEventListener('submit', event => {
 });
 $('#help').addEventListener('click', () => $('#help-dialog').showModal());
 $$('.close-dialog').forEach((button) => button.addEventListener('click', () => { button.closest('dialog').close(); $('#anchor').value = state.anchor; }));
-$('#refresh').addEventListener('click', () => { refreshWatchQuotes(); load(true); }); $('#retry').addEventListener('click', () => load(true));
+$('#refresh').addEventListener('click', () => { refreshWatchQuotes(true); load(true); }); $('#retry').addEventListener('click', () => load(true));
 function setRange(range) {
   state.range = range;
   for (const b of $$('[data-range]')) b.classList.toggle('active', b.dataset.range === range);

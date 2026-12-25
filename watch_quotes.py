@@ -4,22 +4,24 @@ import json
 import math
 import re
 import time
+import threading
+from concurrent.futures import Future
 from functools import lru_cache
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from cn_catalog import canonical
-from market import fetch
+from market import fetch, parse_ts, _US_SHORT
 
 
 def snapshot(price, previous, as_of, source):
     price, previous = float(price), float(previous)
-    if not all(math.isfinite(v) and v > 0 for v in (price, previous)):
+    if not all(math.isfinite(v) and v > 0 for v in (price, previous)) or not math.isfinite(price/previous*100):
         raise ValueError("invalid quote")
     if not re.match(r"^\d{4}-\d{2}-\d{2}", as_of):
         raise ValueError("missing quote date")
-    return dict(price=price, pct=(price / previous - 1) * 100, asOf=as_of, source=source)
+    return dict(price=price, tick=parse_ts(as_of), pct=(price / previous - 1) * 100, asOf=as_of, source=source)
 
 
 def feed_code(market, symbol):
@@ -35,6 +37,22 @@ def feed_code(market, symbol):
     raise ValueError("标的代码无效")
 
 
+def add_day(q, opening, high, low, volume=None, multiplier=1):
+    # Day totals are snapshots, never deltas. Missing fields must not discard the price.
+    try:
+        opening, high, low = map(float, (opening, high, low))
+        if not all(math.isfinite(x) and x > 0 for x in (opening, high, low)):
+            return
+        if low <= opening <= high:
+            q.update(open=opening, high=max(high, q['price']), low=min(low, q['price']))
+        if volume is not None:
+            value = float(volume) * multiplier
+            if math.isfinite(value) and value > 0:
+                q['dayVolume'] = value
+    except (TypeError, ValueError, OverflowError):
+        pass
+
+
 @lru_cache(maxsize=256)
 def _short_quotes(market, codes, bucket):
     result = {}
@@ -42,8 +60,15 @@ def _short_quotes(market, codes, bucket):
         code, = codes
         rows = json.loads(fetch("https://data-api.binance.vision/api/v3/klines?interval=1d&limit=2&symbol=" + code))
         if isinstance(rows, list) and len(rows) == 2:
-            date = dt.datetime.fromtimestamp(rows[-1][0]/1000, dt.timezone.utc).date().isoformat()
-            result[code] = snapshot(rows[-1][4], rows[-2][4], date, "币安 · UTC 日线")
+            bar = rows[-1]
+            # The daily kline's close time is midnight in the future. Use the
+            # sampling instant, and never move an old response into a new day.
+            stamp = min(int(time.time()*1000), int(bar[0])+86399999)
+            sampled = dt.datetime.fromtimestamp(stamp/1000, dt.timezone.utc)
+            if stamp >= int(bar[0]):
+                q = snapshot(bar[4], rows[-2][4], sampled.strftime('%Y-%m-%d %H:%M:%S'), "币安 · UTC 采样")
+                add_day(q, bar[1], bar[2], bar[3], bar[5])
+                result[code] = q
         return result
     fx = market == "fx"
     url = "https://hq.sinajs.cn/list=" if fx else "https://qt.gtimg.cn/q="
@@ -55,18 +80,53 @@ def _short_quotes(market, codes, bucket):
         try:
             if code == "hf_XAU":
                 q = snapshot(fields[0], fields[7], fields[12] + " " + fields[6], "新浪现货黄金")
+                add_day(q, fields[8], fields[4], fields[5])
             elif fx:
                 price = float(fields[8])
                 q = snapshot(price, price - float(fields[11]), fields[-1] + " " + fields[0], "新浪外汇")
+                add_day(q, fields[5], fields[6], fields[7])
             else:
                 stamp = fields[30]
                 if market == "cn":
                     stamp = dt.datetime.strptime(stamp[:14], "%Y%m%d%H%M%S").isoformat(" ")
                 q = snapshot(fields[3], fields[4], stamp, "腾讯行情")
+                if market == 'us':
+                    q['sessionEnd'] = 780 if dt.date.fromisoformat(stamp[:10]) in _US_SHORT else 960
+                if len(fields) > 34:
+                    add_day(q, fields[5], fields[33], fields[34],
+                            fields[36] if len(fields) > 36 else None, 100 if market == 'cn' else 1)
             result[code] = q
         except (IndexError, ValueError, OverflowError):
             continue
     return result
+
+
+# Share in-flight batches across tabs even when the upstream takes over a second.
+_pending = {}
+_pending_lock = threading.Lock()
+
+
+def live_batch(market, codes):
+    key = (market, codes)
+    with _pending_lock:
+        future = _pending.get(key)
+        if future is None:
+            future = _pending[key] = Future()
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        return future.result(timeout=15)
+    try:
+        data = _short_quotes(market, codes, int(time.time()))
+        future.set_result(data)
+        return data
+    except Exception as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _pending_lock:
+            _pending.pop(key, None)
 
 
 def quotes(market, symbols):
@@ -80,7 +140,7 @@ def quotes(market, symbols):
             continue
     if not codes:
         return {}
-    batch = _short_quotes(market, tuple(sorted(set(codes.values()))), int(time.time() // 30))
+    batch = live_batch(market, tuple(sorted(set(codes.values()))))
     return {s: batch[code] for s, code in codes.items() if code in batch}
 
 NEW_YORK = ZoneInfo("America/New_York")
